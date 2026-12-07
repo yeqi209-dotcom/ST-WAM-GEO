@@ -1,7 +1,7 @@
 r"""Evaluate geometry-conditioned actions from an existing four-expert ST-WAM-GEO checkpoint.
 
 Run from the repository root in the LIBERO evaluation environment:
-  python experiments/libero/eval_libero_geometry_abc.py --eval-config /path/eval_config.yaml \
+  python experiments/libero/libero_geo_infer_test.py --eval-config /path/eval_config.yaml \
       --ckpt /path/step_020000.pt --stats /path/dataset_stats.json --output /data/geo_abc
 
 A uses the original policy. B adds current-observation geometry. C uses geometry
