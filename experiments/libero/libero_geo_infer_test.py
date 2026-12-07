@@ -7,8 +7,9 @@ Run from the repository root in the LIBERO evaluation environment:
 A uses the original policy. B adds current-observation geometry. C uses geometry
 from the preceding replan of the same rollout, with the same geometry noise.
 Every replan compares the arms on exactly the same input and action noise.
-By default only A drives the simulator. Use --drive A B C for separate closed-loop
-episodes from the same initial states. C uses A on its first replan (no donor).
+The default LIBERO-10 benchmark runs all ten tasks with 50 initial states per task.
+A, B and C each drive a separate closed-loop episode from every initial state
+(500 episodes per arm, 1,500 total). C uses A on its first replan (no donor).
 actions_*.npz contains normalized model outputs before gripper binarization.
 replans.jsonl reports paired MAE on the prefix executed by the driving arm.
 Baseline timing includes encoding; B/C replay timings cover action denoising
@@ -263,10 +264,11 @@ def main():
     parser.add_argument("--override", action="append", default=[], metavar="key=value",
                         help="Override resolved config values, e.g. model.dino_config.model_path=/local/model.safetensors")
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--tasks", nargs="+", type=int, default=list(range(10)))
-    parser.add_argument("--trials", type=int, default=1, help="Initial states per task, starting at index 0")
-    parser.add_argument("--drive", nargs="+", choices=list("ABC"), default=["A"],
-                        help="Which arms drive separate closed-loop episodes; each also records paired actions")
+    parser.add_argument("--tasks", nargs="+", type=int, default=list(range(10)),
+                        help="LIBERO-10 task IDs (default: all tasks 0 through 9)")
+    parser.add_argument("--trials", type=int, default=50, help="Initial states per task, starting at 0 (default: 50)")
+    parser.add_argument("--drive", nargs="+", choices=list("ABC"), default=list("ABC"),
+                        help="Arms to evaluate in closed loop (default: A B C). Each also records paired actions.")
     parser.add_argument("--alpha", type=float, default=.1)
     parser.add_argument("--geometry-seed", type=int, default=1729)
     parser.add_argument("--geometry-steps", type=int, default=10)
@@ -314,6 +316,9 @@ def main():
             parser.error(f"Unavailable task or number of initial states for task {task}")
 
     ev.set_global_seed(int(cfg.seed), get_worker_init_fn=False)
+    expected_episodes = len(args.tasks) * args.trials * len(args.drive)
+    print(f"LIBERO-10: tasks={args.tasks}, initial states per task={args.trials}, "
+          f"driving arms={args.drive}, total episodes={expected_episodes}", flush=True)
     model = load_policy(cfg, ev)
     dino = model.dino_video_expert
     merged_dino = dino.output_patch_space == "merged" and tuple(dino.latent_patch_size) != (1, 1, 1)
@@ -338,11 +343,13 @@ def main():
                         rates[arm] = sum(group) / len(group)
                 report = dict(alpha=args.alpha, future_offsets=[4, 8], geometry_steps=args.geometry_steps,
                               drive=args.drive, tasks=args.tasks, trials=args.trials, action_seed=int(cfg.seed),
+                              completed_episodes=len(results), expected_episodes=expected_episodes,
                               success_rate_by_drive=rates, episodes=results)
                 tmp = args.output / "summary.json.tmp"
                 tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
                 tmp.replace(args.output / "summary.json")
-                print(f"task={task} trial={trial} drive={drive} success={row['success']} "
+                print(f"[{len(results)}/{expected_episodes}] task={task} trial={trial} "
+                      f"drive={drive} success={row['success']} "
                       f"paired MAE={row['normalized_action_mae']}", flush=True)
 
 
