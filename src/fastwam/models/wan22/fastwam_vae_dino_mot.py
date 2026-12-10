@@ -37,9 +37,9 @@ DINO_FUTURE_MODES = {"predict", "condition_only"}
 class FastWAMVAEDinoMoT(nn.Module):
     """VAE + DINO + action MoT, optionally with a fourth depth expert.
 
-    Expert order is fixed as ``video`` (VAE), ``dino`` (DINO), ``action`` so
-    that the block attention mask has stable segment boundaries. Geometry is
-    appended after action and used only during four-expert training.
+    Expert order is fixed as ``video`` (VAE), ``dino`` (DINO), ``action``,
+    then ``geometry``. Geometry can supervise future depth and, for configured
+    ablations, condition action tokens on current and historical depth.
     """
 
     def __init__(
@@ -199,6 +199,12 @@ class FastWAMVAEDinoMoT(nn.Module):
         if self.geometry_mode not in {"auxiliary", "expert"}:
             raise ValueError("geometry_config.mode must be 'auxiliary' or 'expert'.")
         self.geometry_enabled = bool(self.geometry_config.get("enabled", False))
+        self.geometry_action_conditioning = bool(
+            self.geometry_config.get("action_conditioning", False)
+        )
+        self.geometry_history_conditioning = bool(
+            self.geometry_config.get("history_conditioning", False)
+        )
         self.geometry_video_expert = geometry_video_expert
         if self.geometry_enabled and self.geometry_mode == "expert":
             if geometry_video_expert is None or "geometry" not in self.mot.mixtures:
@@ -209,6 +215,23 @@ class FastWAMVAEDinoMoT(nn.Module):
                 raise ValueError("Fourth-expert order must be video,dino,action,geometry.")
         elif geometry_video_expert is not None or "geometry" in self.mot.mixtures:
             raise ValueError("Geometry expert supplied without enabled expert mode.")
+        if self.geometry_action_conditioning and not self.geometry_enabled:
+            raise ValueError("Geometry action conditioning requires the geometry expert.")
+        if self.geometry_history_conditioning and not self.geometry_action_conditioning:
+            raise ValueError("Geometry history conditioning requires current geometry action conditioning.")
+        if self.geometry_history_conditioning and self.semantic_history_encoder is None:
+            raise ValueError("Geometry history conditioning requires semantic_history_config.enabled=true.")
+        if self.geometry_history_conditioning and not self.semantic_history_uses_history:
+            raise ValueError(
+                "Geometry history conditioning requires semantic_history_config.use_history=true."
+            )
+        if self.geometry_history_conditioning and not bool(
+            self.semantic_history_config.get("geometry_history_enabled", False)
+        ):
+            raise ValueError(
+                "Geometry history conditioning requires "
+                "semantic_history_config.geometry_history_enabled=true."
+            )
         self.geometry_output_channels = 1
         if int(self.geometry_config.get("output_channels", 1)) != 1:
             raise ValueError("Geometry supervision requires output_channels=1.")
@@ -273,6 +296,7 @@ class FastWAMVAEDinoMoT(nn.Module):
         geometry_config: Optional[dict[str, Any]] = None,
         dino_future_mode: str = "predict",
     ):
+        geometry_config = dict(geometry_config or {})
         components = load_wan22_ti2v_5b_components(
             device=device,
             torch_dtype=torch_dtype,
@@ -449,6 +473,11 @@ class FastWAMVAEDinoMoT(nn.Module):
                 dropout=float(semantic_history_config.get("dropout", 0.0)),
                 torch_dtype=torch_dtype,
                 history_source=history_source,
+                history_geometry_dim=(
+                    int(geometry_config.get("hidden_dim", 256))
+                    if bool(semantic_history_config.get("geometry_history_enabled", False))
+                    else None
+                ),
             ).to(device=device, dtype=torch_dtype)
 
         action_expert = ActionDiT.from_pretrained(
@@ -467,7 +496,6 @@ class FastWAMVAEDinoMoT(nn.Module):
             if int(len(expert.blocks)) != int(len(video_expert.blocks)):
                 raise ValueError(f"{name} expert `num_layers` must match VAE video expert.")
 
-        geometry_config = dict(geometry_config or {})
         geometry_config["mode"] = str(geometry_config.get("mode", "auxiliary")).lower()
         geometry_video_expert = None
         mixtures = {"video": video_expert, "dino": dino_video_expert, "action": action_expert}
@@ -654,8 +682,11 @@ class FastWAMVAEDinoMoT(nn.Module):
         *,
         prompts,
         semantic_image: torch.Tensor,
+        context: torch.Tensor,
+        context_mask: torch.Tensor,
         history_dino_latents: Optional[torch.Tensor] = None,
         history_vae_latents: Optional[torch.Tensor] = None,
+        history_geometry: Optional[torch.Tensor] = None,
         history_video: Optional[torch.Tensor] = None,
         tiled: bool = False,
     ) -> torch.Tensor:
@@ -676,7 +707,8 @@ class FastWAMVAEDinoMoT(nn.Module):
             )
         batch_size = int(semantic_image.shape[0])
         if not self.semantic_history_uses_history:
-            if history_dino_latents is not None or history_vae_latents is not None or history_video is not None:
+            if (history_dino_latents is not None or history_vae_latents is not None
+                    or history_geometry is not None or history_video is not None):
                 raise ValueError(
                     "This semantic adapter has use_history=false, so history inputs must be omitted."
                 )
@@ -764,6 +796,44 @@ class FastWAMVAEDinoMoT(nn.Module):
             self._validate_vae_history_latent_shape(history_latents)
         else:
             self._validate_dino_latent_shape(history_latents)
+        geometry_tokens = None
+        geometry_tokens_per_frame = None
+        if self.semantic_history_encoder.history_geometry_in is not None:
+            if history_geometry is None:
+                raise ValueError(
+                    "Geometry history is required by semantic_history_config.geometry_history_enabled."
+                )
+            if self.geometry_video_expert is None:
+                raise ValueError("Geometry history encoding requires the fourth geometry expert.")
+            if history_geometry.ndim != 5 or history_geometry.shape[1] != 1:
+                raise ValueError(
+                    "`history_geometry` must be [B,1,T,H,W], "
+                    f"got {tuple(history_geometry.shape)}."
+                )
+            if history_geometry.shape[0] != batch_size:
+                raise ValueError("Geometry history batch does not match semantic image batch.")
+            if history_geometry.shape[2] != len(self.semantic_history_config.get("history_offsets", [])):
+                raise ValueError(
+                    "Geometry history temporal length does not match "
+                    "semantic_history_config.history_offsets."
+                )
+            geometry_timestep = torch.zeros(
+                (batch_size,), device=self.device, dtype=self.torch_dtype
+            )
+            geometry_history_pre = self.geometry_video_expert.pre_dit(
+                x=history_geometry.to(device=self.device, dtype=self.torch_dtype, non_blocking=True),
+                timestep=geometry_timestep,
+                context=context,
+                context_mask=context_mask,
+                fuse_vae_embedding_in_latents=False,
+            )
+            geometry_tokens = geometry_history_pre["tokens"]
+            geometry_tokens_per_frame = int(geometry_history_pre["meta"]["tokens_per_frame"])
+        elif history_geometry is not None:
+            raise ValueError(
+                "`history_geometry` was provided but "
+                "semantic_history_config.geometry_history_enabled=false."
+            )
         return self.semantic_history_encoder(
             prompts=prompts,
             semantic_image=semantic_image,
@@ -777,6 +847,8 @@ class FastWAMVAEDinoMoT(nn.Module):
                 if self.semantic_history_source == "vae"
                 else None
             ),
+            history_geometry_tokens=geometry_tokens,
+            geometry_history_tokens_per_frame=geometry_tokens_per_frame,
         )
 
     @torch.no_grad()
@@ -928,6 +1000,7 @@ class FastWAMVAEDinoMoT(nn.Module):
         image_is_pad = sample.get("image_is_pad", None)
         history_dino_latents = sample.get("history_dino_latents", None)
         history_vae_latents = sample.get("history_vae_latents", None)
+        history_geometry = sample.get("history_geometry", None)
         history_video = sample.get("history_video", None)
         semantic_image = sample.get("semantic_image", sample.get("vlm_image", None))
         semantic_prompt = sample.get("semantic_prompt", sample.get("prompt", None))
@@ -940,6 +1013,7 @@ class FastWAMVAEDinoMoT(nn.Module):
         if self.intent_encoder is None and self.semantic_history_encoder is None and (
             history_dino_latents is not None
             or history_vae_latents is not None
+            or history_geometry is not None
             or history_video is not None
         ):
             raise ValueError(
@@ -1173,6 +1247,20 @@ class FastWAMVAEDinoMoT(nn.Module):
             context_action = context
             context_action_mask = context_mask
 
+        if history_geometry is not None:
+            if not torch.is_tensor(history_geometry):
+                history_geometry = torch.as_tensor(history_geometry)
+            if history_geometry.ndim == 4:
+                history_geometry = history_geometry.unsqueeze(1)
+            if history_geometry.ndim != 5 or history_geometry.shape[1] != 1:
+                raise ValueError(
+                    "`history_geometry` must be [B,1,T,H,W] or [B,T,H,W], "
+                    f"got {tuple(history_geometry.shape)}."
+                )
+            history_geometry = history_geometry.to(
+                device=self.device, dtype=torch.float32, non_blocking=True
+            )
+
         if self.semantic_history_encoder is not None:
             if semantic_image is None:
                 raise ValueError(
@@ -1182,8 +1270,11 @@ class FastWAMVAEDinoMoT(nn.Module):
             semantic_tokens = self._encode_semantic_history_tokens(
                 prompts=semantic_prompt,
                 semantic_image=semantic_image,
+                context=context,
+                context_mask=context_mask,
                 history_dino_latents=history_dino_latents,
                 history_vae_latents=history_vae_latents,
+                history_geometry=history_geometry,
                 history_video=history_video,
                 tiled=tiled,
             )
@@ -1276,6 +1367,43 @@ class FastWAMVAEDinoMoT(nn.Module):
                     geometry_valid = geometry_valid & (~image_is_pad[:, None, :, None, None])
                 geometry = torch.where(geometry_valid, geometry, torch.zeros_like(geometry))
 
+        if self.geometry_history_conditioning:
+            if history_geometry is None:
+                raise ValueError(
+                    "Geometry history conditioning is enabled, but the batch has no `history_geometry`. "
+                    "Configure data.train.load_history_geometry=true."
+                )
+            if not torch.is_tensor(history_geometry):
+                history_geometry = torch.as_tensor(history_geometry)
+            if history_geometry.ndim == 4:
+                history_geometry = history_geometry.unsqueeze(1)
+            if history_geometry.ndim != 5 or history_geometry.shape[1] != 1:
+                raise ValueError(
+                    "`history_geometry` must be [B,1,T,H,W] or [B,T,H,W], "
+                    f"got {tuple(history_geometry.shape)}."
+                )
+            expected_history_frames = len(self.semantic_history_config.get("history_offsets", []))
+            if history_geometry.shape[0] != batch_size or history_geometry.shape[2] != expected_history_frames:
+                raise ValueError(
+                    "`history_geometry` batch/time dimensions must match the action batch and "
+                    f"configured offsets, got shape={tuple(history_geometry.shape)}."
+                )
+            if geometry is None or tuple(history_geometry.shape[-2:]) != tuple(geometry.shape[-2:]):
+                raise ValueError("`history_geometry` spatial dimensions must match geometry targets.")
+            history_geometry = history_geometry.to(
+                device=self.device, dtype=torch.float32, non_blocking=True
+            )
+            history_geometry = torch.nan_to_num(
+                history_geometry, nan=0.0, posinf=0.0, neginf=0.0
+            )
+        elif history_geometry is not None and not (
+            self.semantic_history_encoder is not None
+            and self.semantic_history_encoder.history_geometry_in is not None
+        ):
+            raise ValueError(
+                "`history_geometry` was provided but geometry-history conditioning is disabled."
+            )
+
         return {
             "context": context_action,
             "context_mask": context_action_mask,
@@ -1297,6 +1425,8 @@ class FastWAMVAEDinoMoT(nn.Module):
             "image_is_pad": image_is_pad,
             "geometry": geometry,
             "geometry_valid": geometry_valid,
+            "current_geometry": None if geometry is None else geometry[:, :, 0:1],
+            "history_geometry": history_geometry,
         }
 
     @torch.no_grad()
@@ -1351,16 +1481,14 @@ class FastWAMVAEDinoMoT(nn.Module):
     def _extend_geometry_attention_mask(
         self, base_mask, *, vae_seq_len, dino_seq_len,
         vae_tokens_per_frame, dino_tokens_per_frame, geometry_seq_len,
+        geometry_tokens_per_frame, action_conditioning,
     ):
-        """Train four experts while retaining the original action dependency graph.
-
-        RGB/DINO future tokens and geometry can mutually attend. Current RGB/
-        DINO and all action queries cannot read any geometry token, so there
-        is no direct or indirect depth path into action inference.
-        """
+        """Build four-expert access with no future-depth path into action."""
         base_len = base_mask.shape[0]
-        if geometry_seq_len <= 0:
+        if geometry_seq_len <= 0 or geometry_tokens_per_frame <= 0:
             raise ValueError("Geometry token sequence cannot be empty.")
+        if geometry_seq_len % geometry_tokens_per_frame:
+            raise ValueError("Geometry token sequence must contain complete frames.")
         protected = torch.zeros(base_len, device=base_mask.device, dtype=torch.bool)
         protected[:min(vae_tokens_per_frame, vae_seq_len)] = True
         protected[vae_seq_len:vae_seq_len + min(dino_tokens_per_frame, dino_seq_len)] = True
@@ -1370,10 +1498,37 @@ class FastWAMVAEDinoMoT(nn.Module):
         mask = base_mask.new_zeros((base_len + geometry_seq_len,) * 2)
         mask[:base_len, :base_len] = base_mask
         world_end = vae_seq_len + dino_seq_len
+        action_start = world_end
+        geometry_current_end = base_len + geometry_tokens_per_frame
+
+        # Future world-model queries may use all geometry features while
+        # predicting their future representation. They never read actions.
         mask[base_len:, :world_end] = True
         mask[base_len:, base_len:] = True
+        mask[base_len + geometry_tokens_per_frame:, action_start:base_len] = False
+
+        # Current geometry is clean input. It can interact only with current
+        # RGB/DINO and current geometry, so action conditioning cannot leak
+        # future depth labels through the geometry expert.
+        mask[base_len:geometry_current_end, :base_len] = False
+        mask[base_len:geometry_current_end, base_len:] = False
+        mask[base_len:geometry_current_end, :min(vae_tokens_per_frame, vae_seq_len)] = True
+        dino_current_start = vae_seq_len
+        dino_current_end = vae_seq_len + min(dino_tokens_per_frame, dino_seq_len)
+        mask[base_len:geometry_current_end, dino_current_start:dino_current_end] = True
+        mask[base_len:geometry_current_end, base_len:geometry_current_end] = True
+
+        # Only B/C allow current depth to influence current RGB/DINO tokens.
+        # A keeps geometry out of every policy-readable representation.
+        if action_conditioning:
+            mask[:min(vae_tokens_per_frame, vae_seq_len), base_len:geometry_current_end] = True
+            mask[dino_current_start:dino_current_end, base_len:geometry_current_end] = True
         mask[min(vae_tokens_per_frame, vae_seq_len):vae_seq_len, base_len:] = True
-        mask[vae_seq_len + min(dino_tokens_per_frame, dino_seq_len):world_end, base_len:] = True
+        mask[dino_current_end:world_end, base_len:] = True
+
+        # Policy queries read only the clean current geometry patch tokens.
+        if action_conditioning:
+            mask[action_start:base_len, base_len:geometry_current_end] = True
         return mask
 
     @staticmethod
@@ -1573,12 +1728,13 @@ class FastWAMVAEDinoMoT(nn.Module):
             noise_geometry = torch.randn_like(clean_geometry)
             noisy_geometry = self.train_video_scheduler.add_noise(
                 clean_geometry, noise_geometry, timestep_video)
+            noisy_geometry[:, :, 0:1] = clean_geometry[:, :, 0:1]
             target_geometry = self.train_video_scheduler.training_target(
                 clean_geometry, noise_geometry, timestep_video)
             geometry_pre = self.geometry_video_expert.pre_dit(
                 x=noisy_geometry, timestep=timestep_video,
                 context=context_video, context_mask=context_video_mask,
-                fuse_vae_embedding_in_latents=False,
+                fuse_vae_embedding_in_latents=True,
             )
             pre_states["geometry"] = geometry_pre
             attention_mask = self._extend_geometry_attention_mask(
@@ -1588,6 +1744,8 @@ class FastWAMVAEDinoMoT(nn.Module):
                 vae_tokens_per_frame=int(vae_pre["meta"]["tokens_per_frame"]),
                 dino_tokens_per_frame=int(dino_pre["meta"]["tokens_per_frame"]),
                 geometry_seq_len=geometry_pre["tokens"].shape[1],
+                geometry_tokens_per_frame=int(geometry_pre["meta"]["tokens_per_frame"]),
+                action_conditioning=self.geometry_action_conditioning,
             )
         tokens_out = self.mot(
             embeds_all={name: state["tokens"] for name, state in pre_states.items()},
@@ -1684,6 +1842,76 @@ class FastWAMVAEDinoMoT(nn.Module):
             "loss_geometry_raw": float(loss_geometry.detach().item()),
         }
 
+    def _prepare_current_geometry_pre_state(
+        self,
+        current_geometry: Optional[torch.Tensor],
+        context: torch.Tensor,
+        context_mask: torch.Tensor,
+    ) -> Optional[dict[str, Any]]:
+        if not self.geometry_action_conditioning:
+            if current_geometry is not None:
+                raise ValueError(
+                    "`current_geometry` was provided, but geometry action conditioning is disabled."
+                )
+            return None
+        if self.geometry_video_expert is None:
+            raise ValueError("Geometry action conditioning requires the fourth geometry expert.")
+        if current_geometry is None:
+            raise ValueError(
+                "This checkpoint uses current geometry for action inference. "
+                "Pass normalized simulator depth as `current_geometry`."
+            )
+        if current_geometry.ndim == 3:
+            current_geometry = current_geometry.unsqueeze(0).unsqueeze(0)
+        elif current_geometry.ndim == 4:
+            current_geometry = current_geometry.unsqueeze(2)
+        if current_geometry.ndim != 5 or current_geometry.shape[1] != 1 or current_geometry.shape[2] != 1:
+            raise ValueError(
+                "`current_geometry` must be [B,1,H,W] or [B,1,1,H,W], "
+                f"got {tuple(current_geometry.shape)}."
+            )
+        current_geometry = current_geometry.to(
+            device=self.device, dtype=self.torch_dtype, non_blocking=True
+        )
+        timestep = torch.zeros(
+            (current_geometry.shape[0],), device=self.device, dtype=self.torch_dtype
+        )
+        return self.geometry_video_expert.pre_dit(
+            x=current_geometry,
+            timestep=timestep,
+            context=context,
+            context_mask=context_mask,
+            fuse_vae_embedding_in_latents=True,
+        )
+
+    def _build_action_inference_attention_mask(
+        self,
+        vae_pre: dict[str, Any],
+        dino_pre: dict[str, Any],
+        action_pre: dict[str, Any],
+        geometry_pre: Optional[dict[str, Any]],
+    ) -> torch.Tensor:
+        base_mask = self._build_tribranch_attention_mask(
+            vae_seq_len=vae_pre["tokens"].shape[1],
+            dino_seq_len=dino_pre["tokens"].shape[1],
+            action_seq_len=action_pre["tokens"].shape[1],
+            vae_tokens_per_frame=int(vae_pre["meta"]["tokens_per_frame"]),
+            dino_tokens_per_frame=int(dino_pre["meta"]["tokens_per_frame"]),
+            device=vae_pre["tokens"].device,
+        )
+        if geometry_pre is None:
+            return base_mask
+        return self._extend_geometry_attention_mask(
+            base_mask,
+            vae_seq_len=vae_pre["tokens"].shape[1],
+            dino_seq_len=dino_pre["tokens"].shape[1],
+            vae_tokens_per_frame=int(vae_pre["meta"]["tokens_per_frame"]),
+            dino_tokens_per_frame=int(dino_pre["meta"]["tokens_per_frame"]),
+            geometry_seq_len=geometry_pre["tokens"].shape[1],
+            geometry_tokens_per_frame=int(geometry_pre["meta"]["tokens_per_frame"]),
+            action_conditioning=self.geometry_action_conditioning,
+        )
+
     @torch.no_grad()
     def _predict_action_noise(
         self,
@@ -1700,6 +1928,7 @@ class FastWAMVAEDinoMoT(nn.Module):
         context_dino_mask: Optional[torch.Tensor] = None,
         context_action: Optional[torch.Tensor] = None,
         context_action_mask: Optional[torch.Tensor] = None,
+        current_geometry: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if context_video is None:
             context_video = context
@@ -1735,36 +1964,45 @@ class FastWAMVAEDinoMoT(nn.Module):
             context=context_action,
             context_mask=context_action_mask,
         )
-        attention_mask = self._build_tribranch_attention_mask(
-            vae_seq_len=vae_pre["tokens"].shape[1],
-            dino_seq_len=dino_pre["tokens"].shape[1],
-            action_seq_len=action_pre["tokens"].shape[1],
-            vae_tokens_per_frame=int(vae_pre["meta"]["tokens_per_frame"]),
-            dino_tokens_per_frame=int(dino_pre["meta"]["tokens_per_frame"]),
-            device=vae_pre["tokens"].device,
+        geometry_pre = self._prepare_current_geometry_pre_state(
+            current_geometry, context_video, context_video_mask
         )
+        attention_mask = self._build_action_inference_attention_mask(
+            vae_pre, dino_pre, action_pre, geometry_pre
+        )
+        embeds_all = {
+            "video": vae_pre["tokens"],
+            "dino": dino_pre["tokens"],
+            "action": action_pre["tokens"],
+        }
+        freqs_all = {
+            "video": vae_pre["freqs"],
+            "dino": dino_pre["freqs"],
+            "action": action_pre["freqs"],
+        }
+        context_all = {
+            "video": {"context": vae_pre["context"], "mask": vae_pre["context_mask"]},
+            "dino": {"context": dino_pre["context"], "mask": dino_pre["context_mask"]},
+            "action": {"context": action_pre["context"], "mask": action_pre["context_mask"]},
+        }
+        t_mod_all = {
+            "video": vae_pre["t_mod"],
+            "dino": dino_pre["t_mod"],
+            "action": action_pre["t_mod"],
+        }
+        if geometry_pre is not None:
+            embeds_all["geometry"] = geometry_pre["tokens"]
+            freqs_all["geometry"] = geometry_pre["freqs"]
+            context_all["geometry"] = {
+                "context": geometry_pre["context"], "mask": geometry_pre["context_mask"]
+            }
+            t_mod_all["geometry"] = geometry_pre["t_mod"]
         tokens_out = self.mot(
-            embeds_all={
-                "video": vae_pre["tokens"],
-                "dino": dino_pre["tokens"],
-                "action": action_pre["tokens"],
-            },
+            embeds_all=embeds_all,
             attention_mask=attention_mask,
-            freqs_all={
-                "video": vae_pre["freqs"],
-                "dino": dino_pre["freqs"],
-                "action": action_pre["freqs"],
-            },
-            context_all={
-                "video": {"context": vae_pre["context"], "mask": vae_pre["context_mask"]},
-                "dino": {"context": dino_pre["context"], "mask": dino_pre["context_mask"]},
-                "action": {"context": action_pre["context"], "mask": action_pre["context_mask"]},
-            },
-            t_mod_all={
-                "video": vae_pre["t_mod"],
-                "dino": dino_pre["t_mod"],
-                "action": action_pre["t_mod"],
-            },
+            freqs_all=freqs_all,
+            context_all=context_all,
+            t_mod_all=t_mod_all,
         )
         return self.action_expert.post_dit(tokens_out["action"], action_pre)
 
@@ -1773,6 +2011,7 @@ class FastWAMVAEDinoMoT(nn.Module):
         self,
         first_frame_vae_latents: torch.Tensor,
         first_frame_dino_latents: torch.Tensor,
+        current_geometry: Optional[torch.Tensor],
         latents_action: torch.Tensor,
         context_video: torch.Tensor,
         context_video_mask: torch.Tensor,
@@ -1800,29 +2039,70 @@ class FastWAMVAEDinoMoT(nn.Module):
             context_mask=context_dino_mask,
             fuse_vae_embedding_in_latents=True,
         )
+        geometry_pre = self._prepare_current_geometry_pre_state(
+            current_geometry, context_video, context_video_mask
+        )
         vae_seq_len = int(vae_pre["tokens"].shape[1])
         dino_seq_len = int(dino_pre["tokens"].shape[1])
-        static_seq_len = vae_seq_len + dino_seq_len
-        attention_mask = self._build_tribranch_attention_mask(
+        action_seq_len = int(latents_action.shape[1])
+        base_mask = self._build_tribranch_attention_mask(
             vae_seq_len=vae_seq_len,
             dino_seq_len=dino_seq_len,
-            action_seq_len=int(latents_action.shape[1]),
+            action_seq_len=action_seq_len,
             vae_tokens_per_frame=int(vae_pre["meta"]["tokens_per_frame"]),
             dino_tokens_per_frame=int(dino_pre["meta"]["tokens_per_frame"]),
             device=vae_pre["tokens"].device,
         )
-        static_kv_cache = self.mot.prefill_static_expert_cache(
-            static_expert_names=("video", "dino"),
-            embeds_all={"video": vae_pre["tokens"], "dino": dino_pre["tokens"]},
-            freqs_all={"video": vae_pre["freqs"], "dino": dino_pre["freqs"]},
-            t_mod_all={"video": vae_pre["t_mod"], "dino": dino_pre["t_mod"]},
-            context_all={
-                "video": {"context": vae_pre["context"], "mask": vae_pre["context_mask"]},
-                "dino": {"context": dino_pre["context"], "mask": dino_pre["context_mask"]},
-            },
-            static_attention_mask=attention_mask[:static_seq_len, :static_seq_len],
+        attention_mask = (
+            base_mask
+            if geometry_pre is None
+            else self._extend_geometry_attention_mask(
+                base_mask,
+                vae_seq_len=vae_seq_len,
+                dino_seq_len=dino_seq_len,
+                vae_tokens_per_frame=int(vae_pre["meta"]["tokens_per_frame"]),
+                dino_tokens_per_frame=int(dino_pre["meta"]["tokens_per_frame"]),
+                geometry_seq_len=geometry_pre["tokens"].shape[1],
+                geometry_tokens_per_frame=int(geometry_pre["meta"]["tokens_per_frame"]),
+                action_conditioning=self.geometry_action_conditioning,
+            )
         )
-        return static_kv_cache, attention_mask, static_seq_len
+        static_names = ["video", "dino"]
+        embeds_all = {"video": vae_pre["tokens"], "dino": dino_pre["tokens"]}
+        freqs_all = {"video": vae_pre["freqs"], "dino": dino_pre["freqs"]}
+        t_mod_all = {"video": vae_pre["t_mod"], "dino": dino_pre["t_mod"]}
+        context_all = {
+            "video": {"context": vae_pre["context"], "mask": vae_pre["context_mask"]},
+            "dino": {"context": dino_pre["context"], "mask": dino_pre["context_mask"]},
+        }
+        if geometry_pre is not None:
+            static_names.append("geometry")
+            embeds_all["geometry"] = geometry_pre["tokens"]
+            freqs_all["geometry"] = geometry_pre["freqs"]
+            t_mod_all["geometry"] = geometry_pre["t_mod"]
+            context_all["geometry"] = {
+                "context": geometry_pre["context"], "mask": geometry_pre["context_mask"]
+            }
+        static_seq_len = sum(int(embeds_all[name].shape[1]) for name in static_names)
+        # The MoT order puts action before geometry. Reindex the training-style
+        # full mask to match the static-cache order video,dino,geometry,action.
+        action_start = vae_seq_len + dino_seq_len
+        action_end = action_start + action_seq_len
+        static_indices = list(range(vae_seq_len + dino_seq_len))
+        if geometry_pre is not None:
+            static_indices.extend(range(action_end, action_end + int(geometry_pre["tokens"].shape[1])))
+        inference_indices = static_indices + list(range(action_start, action_end))
+        inference_attention_mask = attention_mask[inference_indices][:, inference_indices]
+        static_attention_mask = attention_mask[static_indices][:, static_indices]
+        static_kv_cache = self.mot.prefill_static_expert_cache(
+            static_expert_names=tuple(static_names),
+            embeds_all=embeds_all,
+            freqs_all=freqs_all,
+            t_mod_all=t_mod_all,
+            context_all=context_all,
+            static_attention_mask=static_attention_mask,
+        )
+        return static_kv_cache, inference_attention_mask, static_seq_len
 
     @torch.no_grad()
     def _predict_action_noise_with_static_cache(
@@ -1873,6 +2153,8 @@ class FastWAMVAEDinoMoT(nn.Module):
         tiled: bool = False,
         history_dino_latents: Optional[torch.Tensor] = None,
         history_vae_latents: Optional[torch.Tensor] = None,
+        current_geometry: Optional[torch.Tensor] = None,
+        history_geometry: Optional[torch.Tensor] = None,
         history_video: Optional[torch.Tensor] = None,
         semantic_image: Optional[torch.Tensor] = None,
         semantic_prompt: Optional[str] = None,
@@ -1882,6 +2164,7 @@ class FastWAMVAEDinoMoT(nn.Module):
         if self.intent_encoder is None and self.semantic_history_encoder is None and (
             history_dino_latents is not None
             or history_vae_latents is not None
+            or history_geometry is not None
             or history_video is not None
         ):
             raise ValueError(
@@ -1938,6 +2221,36 @@ class FastWAMVAEDinoMoT(nn.Module):
         context_dino_mask = context_mask
         context_action = context
         context_action_mask = context_mask
+
+        if history_geometry is not None:
+            if not torch.is_tensor(history_geometry):
+                history_geometry = torch.as_tensor(history_geometry)
+            if history_geometry.ndim == 3:
+                history_geometry = history_geometry.unsqueeze(0).unsqueeze(0)
+            elif history_geometry.ndim == 4:
+                history_geometry = history_geometry.unsqueeze(1)
+            if history_geometry.ndim != 5 or history_geometry.shape[1] != 1:
+                raise ValueError(
+                    "`history_geometry` must be [1,1,T,H,W] or [1,T,H,W], "
+                    f"got {tuple(history_geometry.shape)}."
+                )
+            history_geometry = history_geometry.to(
+                device=self.device, dtype=self.torch_dtype, non_blocking=True
+            )
+        if self.geometry_history_conditioning:
+            if history_geometry is None:
+                raise ValueError(
+                    "This checkpoint uses historical geometry through CAIR. "
+                    "Pass `history_geometry` with the configured frame offsets."
+                )
+            expected_history_frames = len(self.semantic_history_config.get("history_offsets", []))
+            if history_geometry.shape[0] != 1 or history_geometry.shape[2] != expected_history_frames:
+                raise ValueError(
+                    "`history_geometry` batch/time dimensions do not match configured offsets: "
+                    f"got {tuple(history_geometry.shape)}."
+                )
+        elif history_geometry is not None:
+            raise ValueError("`history_geometry` was provided but geometry-history conditioning is disabled.")
 
         generator = None if seed is None else torch.Generator(device=rand_device).manual_seed(seed)
         latents_action = torch.randn(
@@ -2069,8 +2382,11 @@ class FastWAMVAEDinoMoT(nn.Module):
             semantic_tokens = self._encode_semantic_history_tokens(
                 prompts=semantic_prompt,
                 semantic_image=semantic_image,
+                context=context,
+                context_mask=context_mask,
                 history_dino_latents=history_dino_latents,
                 history_vae_latents=history_vae_latents,
+                history_geometry=history_geometry,
                 history_video=history_video,
                 tiled=tiled,
             )
@@ -2087,6 +2403,7 @@ class FastWAMVAEDinoMoT(nn.Module):
             static_kv_cache, static_attention_mask, static_seq_len = self._prefill_action_static_cache(
                 first_frame_vae_latents=first_frame_vae_latents,
                 first_frame_dino_latents=first_frame_dino_latents,
+                current_geometry=current_geometry,
                 latents_action=latents_action,
                 context_video=context_video,
                 context_video_mask=context_video_mask,
@@ -2128,6 +2445,7 @@ class FastWAMVAEDinoMoT(nn.Module):
                     context_dino_mask=context_dino_mask,
                     context_action=context_action,
                     context_action_mask=context_action_mask,
+                    current_geometry=current_geometry,
                 )
             latents_action = self.infer_action_scheduler.step(pred_action, step_delta_action, latents_action)
 
@@ -2248,6 +2566,7 @@ class FastWAMVAEDinoMoT(nn.Module):
             "history_offsets",
             "max_history_frames",
             "num_output_tokens",
+            "geometry_history_enabled",
         ):
             if key in checkpoint_config and key in self.semantic_history_config:
                 if checkpoint_config[key] != self.semantic_history_config[key]:
@@ -2282,7 +2601,10 @@ class FastWAMVAEDinoMoT(nn.Module):
                 config = dict(checkpoint.get("geometry_config") or {})
                 if config.get("mode") != "expert":
                     raise ValueError("Fourth-expert checkpoint must declare geometry_config.mode=expert.")
-                for key in ("hidden_dim", "ffn_dim", "patch_size", "freq_dim", "eps"):
+                for key in (
+                    "hidden_dim", "ffn_dim", "patch_size", "freq_dim", "eps",
+                    "action_conditioning", "history_conditioning",
+                ):
                     if config.get(key) != self.geometry_config.get(key):
                         raise ValueError(f"Checkpoint geometry_config.{key} mismatch.")
                 if geometry_keys != expected:
@@ -2356,10 +2678,43 @@ class FastWAMVAEDinoMoT(nn.Module):
                 )
         if self.semantic_history_encoder is not None:
             if "semantic_history_encoder" in payload:
-                self.semantic_history_encoder.load_adapter_state_dict(
-                    payload["semantic_history_encoder"],
-                    strict=True,
+                checkpoint_semantic_config = dict(payload.get("semantic_history_config") or {})
+                initializes_geometry_history = (
+                    self.semantic_history_encoder.history_geometry_in is not None
+                    and not bool(checkpoint_semantic_config.get("geometry_history_enabled", False))
                 )
+                adapter_state = payload["semantic_history_encoder"]
+                if initializes_geometry_history:
+                    own_adapter_keys = set(self.semantic_history_encoder.adapter_state_dict())
+                    incoming_adapter_keys = set(adapter_state)
+                    allowed_missing_prefixes = (
+                        "history_geometry_in.",
+                        "geometry_history_time_embed.",
+                        "geometry_history_stream_embed",
+                    )
+                    unexpected = sorted(incoming_adapter_keys - own_adapter_keys)
+                    missing = sorted(own_adapter_keys - incoming_adapter_keys)
+                    disallowed_missing = [
+                        key for key in missing
+                        if not key.startswith(allowed_missing_prefixes)
+                    ]
+                    if unexpected or disallowed_missing:
+                        raise RuntimeError(
+                            "Semantic history adapter initialization mismatch: "
+                            f"unexpected={unexpected[:10]} missing={disallowed_missing[:10]}"
+                        )
+                    self.semantic_history_encoder.load_adapter_state_dict(
+                        adapter_state, strict=False
+                    )
+                    logger.info(
+                        "Initialized semantic-history adapter from a checkpoint without geometry "
+                        "history weights; new geometry-history projections remain randomly initialized."
+                    )
+                else:
+                    self.semantic_history_encoder.load_adapter_state_dict(
+                        adapter_state,
+                        strict=True,
+                    )
             else:
                 logger.info(
                     "FastWAMVAEDinoMoT semantic_history_encoder is enabled, but checkpoint has no "

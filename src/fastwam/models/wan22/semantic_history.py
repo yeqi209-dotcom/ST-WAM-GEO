@@ -70,6 +70,7 @@ class QwenDINOHistoryActionAdapter(nn.Module):
         attn_implementation: Optional[str] = None,
         torch_dtype: torch.dtype = torch.bfloat16,
         history_source: str = "dino",
+        history_geometry_dim: Optional[int] = None,
     ):
         super().__init__()
         self.history_source = str(history_source).strip().lower()
@@ -97,6 +98,9 @@ class QwenDINOHistoryActionAdapter(nn.Module):
         self.dino_dim = int(dino_dim)
         self.freeze_vlm = bool(freeze_vlm)
         self.vlm_dtype = torch_dtype
+        self.history_geometry_dim = (
+            None if history_geometry_dim is None else int(history_geometry_dim)
+        )
 
         self.processor = self._load_processor(
             processor_min_pixels=processor_min_pixels,
@@ -123,6 +127,16 @@ class QwenDINOHistoryActionAdapter(nn.Module):
         )
         self.history_in = nn.Linear(self.dino_dim, self.resampler_dim)
         self.history_time_embed = nn.Embedding(self.max_history_frames, self.resampler_dim)
+        if self.history_geometry_dim is not None:
+            self.history_geometry_in = nn.Linear(self.history_geometry_dim, self.resampler_dim)
+            self.geometry_history_time_embed = nn.Embedding(self.max_history_frames, self.resampler_dim)
+            self.geometry_history_stream_embed = nn.Parameter(
+                torch.zeros(1, 1, self.resampler_dim)
+            )
+        else:
+            self.history_geometry_in = None
+            self.geometry_history_time_embed = None
+            self.register_parameter("geometry_history_stream_embed", None)
         self.fusion_layers = nn.ModuleList(
             [
                 nn.ModuleDict(
@@ -240,6 +254,13 @@ class QwenDINOHistoryActionAdapter(nn.Module):
         ):
             module.train()
             module.requires_grad_(True)
+        if self.history_geometry_in is not None:
+            self.history_geometry_in.train()
+            self.history_geometry_in.requires_grad_(True)
+            self.geometry_history_time_embed.train()
+            self.geometry_history_time_embed.requires_grad_(True)
+        if self.geometry_history_stream_embed is not None:
+            self.geometry_history_stream_embed.requires_grad_(True)
         self.qwen_queries.requires_grad_(True)
 
     def adapter_state_dict(self) -> dict[str, torch.Tensor]:
@@ -372,6 +393,30 @@ class QwenDINOHistoryActionAdapter(nn.Module):
         history = history + self.history_time_embed(time_ids)
         return history
 
+    def _geometry_history_tokens(
+        self,
+        history_tokens: torch.Tensor,
+        *,
+        history_frames: int,
+        tokens_per_frame: int,
+    ) -> torch.Tensor:
+        if self.history_geometry_in is None:
+            raise ValueError("Geometry history was provided but its adapter is disabled.")
+        if history_tokens.ndim != 3:
+            raise ValueError("Geometry history tokens must be [B,T*P,D].")
+        if history_frames != len(self.history_offsets) or history_tokens.shape[1] != history_frames * tokens_per_frame:
+            raise ValueError("Geometry history token layout does not match the configured frame offsets.")
+        if history_tokens.shape[-1] != self.history_geometry_dim:
+            raise ValueError(
+                f"Geometry history dim mismatch: got {history_tokens.shape[-1]}, "
+                f"expected {self.history_geometry_dim}."
+            )
+        history = self.history_geometry_in(history_tokens)
+        time_ids = torch.arange(history_frames, device=history.device).view(1, history_frames, 1)
+        time_ids = time_ids.expand(history.shape[0], -1, tokens_per_frame).reshape(history.shape[0], -1)
+        history = history + self.geometry_history_time_embed(time_ids)
+        return history + self.geometry_history_stream_embed.to(history)
+
     def forward(
         self,
         *,
@@ -379,11 +424,14 @@ class QwenDINOHistoryActionAdapter(nn.Module):
         semantic_image: torch.Tensor,
         history_dino_latents: Optional[torch.Tensor] = None,
         history_vae_latents: Optional[torch.Tensor] = None,
+        history_geometry_tokens: Optional[torch.Tensor] = None,
+        geometry_history_tokens_per_frame: Optional[int] = None,
     ) -> torch.Tensor:
         qwen_hidden, attention_mask = self.encode_qwen_hidden(prompts, semantic_image)
         qwen_tokens = self._resample_qwen(qwen_hidden, attention_mask)
         if not self.use_history:
-            if history_dino_latents is not None or history_vae_latents is not None:
+            if (history_dino_latents is not None or history_vae_latents is not None
+                    or history_geometry_tokens is not None):
                 raise ValueError(
                     "History latents were provided although this semantic adapter has use_history=false."
                 )
@@ -402,7 +450,19 @@ class QwenDINOHistoryActionAdapter(nn.Module):
             raise ValueError(
                 f"History {self.history_source.upper()} latents are required when use_history=true."
             )
+        history_frames = int(history_latents.shape[2])
         history_tokens = self._history_tokens(history_latents)
+        if history_geometry_tokens is not None:
+            if geometry_history_tokens_per_frame is None:
+                raise ValueError("Geometry history requires `geometry_history_tokens_per_frame`.")
+            geometry_tokens = self._geometry_history_tokens(
+                history_geometry_tokens,
+                history_frames=history_frames,
+                tokens_per_frame=int(geometry_history_tokens_per_frame),
+            )
+            history_tokens = torch.cat((history_tokens, geometry_tokens), dim=1)
+        elif self.history_geometry_in is not None:
+            raise ValueError("Geometry history features are required by this adapter.")
         x = qwen_tokens
         for layer in self.fusion_layers:
             q = layer["q_norm"](x)

@@ -6,6 +6,8 @@
 基础安装和权重准备见 [README](README.md)；旧辅助 head 实验说明保留在
 [GEOMETRY_README](GEOMETRY_README.md)，其 `*_geometry_aux` task 仍可运行。
 本版本请选 `libero_geometry_mot` 或 `robotwin_geometry_mot`。
+LIBERO 的 C/Ours 与 A/B 消融、训练服务器 DINO cache 来源及 simulator 真值深度准备步骤见
+[真值几何与 CAIR 训练指南](configs/TRAIN_LIBERO_GT_GEOMETRY_CAIR.md)。该指南中的路径均指服务器数据盘，深度和 DINO cache 不放入本地开发目录或 Git。
 
 ## 模型与训练目标
 
@@ -35,9 +37,10 @@ geometry expert 随机初始化，基础三 expert 和 CAIR 初始化方式沿�
 96×80 深度产生 4320 个 geometry tokens。目标空间尺寸必须可被 patch size 整除。
 
 geometry 与视频分支使用同一个 video timestep 和 scheduler，但采样独立 Gaussian
-noise。所有 geometry 帧都加噪，不向模型提供 clean f0 depth 条件。目标为 scheduler
-定义的 flow velocity；loss 是有效未来像素的 **MSE**，乘同一 video timestep weight。
-它与旧版辅助 head 的 clean depth L1 目标不同。
+noise。geometry 的 f0 保留干净当前深度并设为 timestep 0，future depth frames 加噪并用
+flow velocity 监督。C/Ours 和 B 将 clean f0 geometry tokens 提供给动作分支，A 关闭这条路径。
+目标为 scheduler 定义的 flow velocity；loss 是有效未来像素的 **MSE**，乘同一 video timestep
+weight。它与旧版辅助 head 的 clean depth L1 目标不同。
 
 ```text
 L = 1.0 L_vae_flow + 0.02 L_dino_flow + 1.0 L_action_flow + 0.05 L_geometry_flow
@@ -56,20 +59,20 @@ geometry expert 位于 `model.dit` 中，自动加入原 trainer 的优化器和
 
 | Query | 当前 VAE/DINO | 未来 world | action | geometry |
 |---|---|---|---|---|
-| 当前 VAE/DINO | 是 | 否 | 否 | 否 |
+| 当前 VAE/DINO | 是 | 否 | 否 | C/B 可读当前 geometry；A 不读 |
 | 未来 world | 沿用 baseline | 沿用 baseline | 否 | 是 |
-| action | 是 | 否 | 是 | 否 |
-| geometry | 是 | 是 | 否 | 是 |
+| action | 是 | 否 | 是 | C/B 仅读当前 geometry |
+| 当前 geometry | 仅当前 RGB/DINO | 否 | 否 | 当前 geometry |
+| 未来 geometry | 是 | 是 | 否 | 是 |
 
-当前 VAE/DINO 和 action 构成一个不读取未来 world/geometry 的闭合集合；这也排除了
-“geometry → future RGB/DINO → current tokens → action”的间接泄漏。expert 模式会
-检查原三分支 mask 是否满足这一约束；若切换到会让当前帧读取未来帧的 bidirectional
-world mask，将显式报错。
+Action 只读当前 VAE/DINO、action tokens 和配置允许的当前 geometry。历史 geometry 通过
+CAIR 与历史 DINO 一起编码为 action-context tokens。当前 geometry queries 被限制为只读当前
+geometry、当前 VAE 和当前 DINO，因此不从未来深度标签泄漏信息。未来 RGB/DINO/geometry
+可用于未来表征监督，不进入当前动作路径。
 
-因此保留原 `infer_action` 接口和三分支 action denoising 计算路径。推理不需要深度
-标签、几何 teacher、geometry cache 或 geometry expert 前向。`MoT.forward` 仅在
-`torch.no_grad()` 下允许省略注册为可选的 geometry expert；训练缺失分支会报错。
-原 static-KV cache 实现继续只预填 VAE/DINO 当前 tokens。
+推理仍只迭代去噪动作。B/C 会编码当前 MuJoCo metric depth，C 还会将对齐的历史 geometry
+送入 CAIR；A 维持 RGB/VAE、DINO、proprio 与 Qwen/CAIR 的 DINO 历史路径。不会调用未来 geometry
+sampler。静态 KV cache 会预填当前 VAE/DINO/geometry tokens。
 
 建议用原版 baseline task 加载新 checkpoint 评测，从而不实例化 geometry expert，
 连它的参数显存也可省去：
@@ -84,8 +87,8 @@ python experiments/libero/run_libero_manager.py \
   model.semantic_history_config.vlm_model_name_or_path=/path/to/Qwen3-VL-4B-Instruct
 ```
 
-baseline loader 会非严格加载 MoT，忽略 `mixtures.geometry.*`，保留原三分支及 CAIR
-权重。这里只是推理计算路径/输入接口保持一致；训练后参数和动作效果会改变，收益需要实测。
+带 geometry action conditioning 的 checkpoint 需使用本分支的 geometry task/config 评测，不能
+通过 baseline loader 忽略 geometry expert。LIBERO eval 会按配置启用 MuJoCo depth rendering。
 本实现也不是 GeoSem-WAM 的完整复现。
 
 ## 数据和缓存
@@ -95,11 +98,10 @@ baseline loader 会非严格加载 MoT，忽略 `mixtures.geometry.*`，保留�
 相机拼接、方向和裁剪一致。更改数据集顺序或切分后必须重新生成对应的 cache。
 
 LIBERO 顺序是 `image` 在左、`wrist_image` 在右；RoboTwin 为上方主相机、下方左右腕相机。
-默认假设 metric depth（米），以 `clip(depth,0,10)/10` 归一化。MuJoCo 深度缓冲需先
-转换为 metric depth；普通单目 teacher 的 relative/inverse depth 不能直接当米。
-若离线 teacher 输出已统一到 `[0,1]`，设置
-`data.train.geometry_normalize=none`，并按输出约定设置 `geometry_min_depth`。
-本版本不包含尺度不变损失或深度 teacher 推理程序。对各相机分别估深度再拼接。
+训练使用 MuJoCo metric depth（米），以 `clip(depth,0,10)/10` 归一化。MuJoCo 深度缓冲先转换
+为 metric depth。真值 bank 通过源 demonstration simulator state 与 no-noops LeRobot global
+index 的 sidecar 对齐，在服务器生成。当前仓库的 packer 不渲染深度，逐帧 mapping 未验证时
+不能按相同总长度假定顺序一致。
 
 推荐每个窗口的缓存内容如下：
 
@@ -135,8 +137,9 @@ LIBERO RGB/动作演示仍使用四套 LeRobot 数据。若放在实例
 `/root/autodl-tmp/dataset/libero/`，需覆盖 `data.train.dataset_dirs`，或把本副本默认
 `data/libero_mujoco3.3.2/` 下的四个数据目录链接到该路径。打包和训练必须使用同样的目录顺序。
 
-文本/VAE/DINO 缓存继续用 baseline task 预计算，以免预计算阶段尝试读取尚未生成的
-geometry cache：
+文本/VAE 缓存可沿用 baseline task 预计算。DINO cache 优先使用训练指南列出的 ST-WAM
+ModelScope LIBERO frame_mmap cache，在服务器下载并验证数据对应关系；若数据版本或顺序不匹配，
+再从当前数据重算。不要把该 cache 下载进本地开发仓库。
 
 ```bash
 BASE_TASK=libero_wan5b_dino_s_aux_mot_short_qwen3vl_hist4_vae_mmap_2cam_224_1e-4

@@ -1,0 +1,17 @@
+# B: future simulator-depth supervision plus clean current-depth action
+# conditioning. CAIR keeps its baseline DINO history and receives no depth history.
+# @package _global_
+defaults:
+  - libero_geometry_mot
+  - _self_
+
+model:
+  geometry_config:
+    action_conditioning: true
+    history_conditioning: false
+  semantic_history_config:
+    geometry_history_enabled: false
+data:
+  train:
+    geometry_frame_cache_path: null
+    load_history_geometry: false

@@ -72,6 +72,9 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         geometry_max_depth: float = 10.0,
         geometry_min_depth: Optional[float] = 0.0,
         geometry_size: Optional[list[int]] = None,
+        geometry_frame_cache_path: Optional[str] = None,
+        load_history_geometry: bool = False,
+        history_geometry_frame_offsets: Optional[list[int]] = None,
     ):
         self.lerobot_dataset = BaseLerobotDataset(
             dataset_dirs=dataset_dirs,
@@ -178,6 +181,17 @@ class RobotVideoDataset(torch.utils.data.Dataset):
             if geometry_size is not None
             else [int(video_size[0]), int(video_size[1])]
         )
+        self.geometry_frame_cache_path = geometry_frame_cache_path
+        self.load_history_geometry = bool(load_history_geometry)
+        if history_geometry_frame_offsets is None:
+            history_geometry_frame_offsets = self.history_dino_frame_offsets
+        self.history_geometry_frame_offsets = [int(offset) for offset in history_geometry_frame_offsets]
+        if self.load_history_geometry and not self.history_geometry_frame_offsets:
+            raise ValueError("`history_geometry_frame_offsets` must be nonempty when loading geometry history.")
+        if self.load_history_geometry and not self.geometry_frame_cache_path:
+            raise ValueError("`load_history_geometry=true` requires `geometry_frame_cache_path`.")
+        self._geometry_frame_mmap = None
+        self._geometry_frame_mmap_shape = None
         if self.geometry_enabled and self.geometry_size[0] * video_size[1] != self.geometry_size[1] * video_size[0]:
             raise ValueError("`geometry_size` must preserve the RGB `video_size` aspect ratio.")
         if self.geometry_enabled and (
@@ -266,6 +280,8 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         geometry_cache_dir = getattr(self, "geometry_cache_dir", None)
         if geometry_cache_dir is not None and str(geometry_cache_dir).strip() != "":
             active_cache_dirs.append("geometry_cache_dir")
+        if self.geometry_frame_cache_path:
+            active_cache_dirs.append("geometry_frame_cache_path")
         if not active_cache_dirs:
             return
         raise ValueError(
@@ -311,6 +327,48 @@ class RobotVideoDataset(torch.utils.data.Dataset):
 
     def _get_history_vae_global_indices(self, idx: int) -> list[int]:
         return self._get_global_indices_for_offsets(idx, self.history_vae_frame_offsets)
+
+    def _get_history_geometry_global_indices(self, idx: int) -> list[int]:
+        return self._get_global_indices_for_offsets(idx, self.history_geometry_frame_offsets)
+
+    def _open_geometry_frame_mmap(self) -> None:
+        if self._geometry_frame_mmap is not None or not self.load_history_geometry:
+            return
+        path = str(self.geometry_frame_cache_path)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Missing geometry frame cache: {path}")
+        frame_bank = np.load(path, mmap_mode="r", allow_pickle=False)
+        if frame_bank.ndim != 3:
+            raise ValueError(f"Geometry frame cache must be [N,H,W], got {frame_bank.shape}")
+        if frame_bank.shape[0] != len(self.lerobot_dataset):
+            raise ValueError(
+                f"Geometry frame cache has {frame_bank.shape[0]} frames, "
+                f"but the configured LeRobot dataset has {len(self.lerobot_dataset)}."
+            )
+        if tuple(frame_bank.shape[-2:]) != tuple(self.geometry_size):
+            raise ValueError(
+                f"Geometry frame cache resolution {frame_bank.shape[-2:]} "
+                f"does not match geometry_size={self.geometry_size}."
+            )
+        self._geometry_frame_mmap = frame_bank
+        self._geometry_frame_mmap_shape = tuple(int(value) for value in frame_bank.shape)
+
+    def _load_history_geometry(self, idx: int) -> Optional[torch.Tensor]:
+        if not self.load_history_geometry:
+            return None
+        self._open_geometry_frame_mmap()
+        frame_indices = self._get_history_geometry_global_indices(idx)
+        total_frames = int(self._geometry_frame_mmap_shape[0])
+        if any(frame_idx < 0 or frame_idx >= total_frames for frame_idx in frame_indices):
+            raise IndexError(f"History geometry frame indices are outside the cache: {frame_indices}")
+        values = np.asarray(self._geometry_frame_mmap[frame_indices], dtype=np.float32)
+        valid = np.isfinite(values)
+        if self.geometry_min_depth is not None:
+            valid &= values > float(self.geometry_min_depth)
+        values = np.where(valid, values, 0.0)
+        if self.geometry_normalize == "unit":
+            values = np.clip(values, 0.0, self.geometry_max_depth) / self.geometry_max_depth
+        return torch.from_numpy(np.ascontiguousarray(values[None]))
 
     @staticmethod
     def _mmap_dtype_from_metadata(metadata: dict, metadata_path: str, cache_name: str):
@@ -918,6 +976,9 @@ class RobotVideoDataset(torch.utils.data.Dataset):
             )
             data["geometry"] = geometry
             data["geometry_valid"] = geometry_valid
+        history_geometry = self._load_history_geometry(resolved_sample_idx)
+        if history_geometry is not None:
+            data["history_geometry"] = history_geometry
         if self.load_semantic_image:
             if video is not None:
                 data["semantic_image"] = video[:, 0].contiguous()

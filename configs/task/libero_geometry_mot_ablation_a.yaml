@@ -1,0 +1,17 @@
+# A: future simulator-depth supervision only. The frozen-VLM/DINO CAIR baseline
+# remains active, while geometry does not condition action inference.
+# @package _global_
+defaults:
+  - libero_geometry_mot
+  - _self_
+
+model:
+  geometry_config:
+    action_conditioning: false
+    history_conditioning: false
+  semantic_history_config:
+    geometry_history_enabled: false
+data:
+  train:
+    geometry_frame_cache_path: null
+    load_history_geometry: false

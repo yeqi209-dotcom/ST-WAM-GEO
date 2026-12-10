@@ -50,7 +50,7 @@ def as_uint8_rgb_image(image):
     return np.ascontiguousarray(np.clip(image, 0, 255).astype(np.uint8))
 
 
-def get_libero_env(task, resolution, seed, env_num=1):
+def get_libero_env(task, resolution, seed, env_num=1, camera_depths=False):
     """Initializes and returns the LIBERO environment, along with the task description."""
     task_description = task.language
     task_bddl_file = (
@@ -63,6 +63,8 @@ def get_libero_env(task, resolution, seed, env_num=1):
         "camera_heights": resolution,
         "camera_widths": resolution,
     }
+    if camera_depths:
+        env_args["camera_depths"] = True
     if env_num > 1:
         env = SubprocVectorEnv([lambda: OffScreenRenderEnv(**env_args) for _ in range(env_num)])
     else:
@@ -89,6 +91,30 @@ def get_libero_image(obs):
         "image": img,
         "wrist_image": wrist_img
     }
+
+
+def get_libero_metric_depth_pair(obs, sim):
+    """Convert aligned robosuite depth buffers to rotated metric depth maps."""
+    extent = sim.model.stat.extent
+    near = sim.model.vis.map.znear * extent
+    far = sim.model.vis.map.zfar * extent
+    if not 0 < near < far:
+        raise ValueError(f"Unexpected MuJoCo clipping planes: {near}, {far}")
+    views = []
+    for camera in ("agentview", "robot0_eye_in_hand"):
+        key = f"{camera}_depth"
+        if key not in obs:
+            raise KeyError(f"LIBERO observation has no {key!r}; enable camera_depths=True.")
+        depth = np.asarray(obs[key], dtype=np.float64)
+        if depth.ndim == 3 and depth.shape[-1] == 1:
+            depth = depth[..., 0]
+        if depth.shape != obs[f"{camera}_image"].shape[:2] or not np.isfinite(depth).all():
+            raise ValueError(f"Invalid or unaligned {camera} depth map.")
+        if depth.min() < -1e-5 or depth.max() > 1 + 1e-5:
+            raise ValueError(f"{camera} depth is outside the expected MuJoCo [0,1] buffer range.")
+        depth = depth[::-1, ::-1].clip(0, 1)
+        views.append((near / (1 - depth * (1 - near / far))).astype(np.float32))
+    return np.stack(views)
 
 def save_rollout_video(rollout_dir, rollout_images, idx, success, task_description, log_file=None, fps=24):
     """Saves an MP4 replay of an episode."""

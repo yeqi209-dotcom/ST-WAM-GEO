@@ -53,7 +53,8 @@ def real_modules():
                 del sys.modules[name]
 
 
-def make_model(modules, enabled=True, checkpointing=False, dtype=torch.float32):
+def make_model(modules, enabled=True, checkpointing=False, dtype=torch.float32,
+               action_conditioning=False):
     common = dict(hidden_dim=12, ffn_dim=24, text_dim=8, freq_dim=8,
                   eps=1e-6, num_heads=1, attn_head_dim=12, num_layers=2,
                   use_gradient_checkpointing=checkpointing)
@@ -66,7 +67,9 @@ def make_model(modules, enabled=True, checkpointing=False, dtype=torch.float32):
     mixtures = dict(video=video, dino=dino, action=action)
     geometry = None
     config = dict(enabled=enabled, mode="expert", hidden_dim=8,
-                  ffn_dim=16, freq_dim=8, eps=1e-6, patch_size=[1, 2, 2])
+                  ffn_dim=16, freq_dim=8, eps=1e-6, patch_size=[1, 2, 2],
+                  action_conditioning=action_conditioning,
+                  history_conditioning=False)
     if enabled:
         geometry = modules.geometry_video_dit.GeometryVideoDiT(
             **{**common, "hidden_dim": 8, "ffn_dim": 16}, patch_size=(1, 2, 2))
@@ -172,7 +175,9 @@ def masks(model, states):
     base = model._build_tribranch_attention_mask(
         **kwargs, action_seq_len=states["action"]["tokens"].shape[1], device=torch.device("cpu"))
     return base, model._extend_geometry_attention_mask(
-        base, **kwargs, geometry_seq_len=states["geometry"]["tokens"].shape[1])
+        base, **kwargs, geometry_seq_len=states["geometry"]["tokens"].shape[1],
+        geometry_tokens_per_frame=states["geometry"]["meta"]["tokens_per_frame"],
+        action_conditioning=model.geometry_action_conditioning)
 
 
 def test_geometry_cannot_leak_into_action_across_real_layers(real_modules):
@@ -193,6 +198,22 @@ def test_geometry_cannot_leak_into_action_across_real_layers(real_modules):
         call_mot(model, {k: s for k, s in states.items() if k != "geometry"}, base)
 
 
+def test_ablation_a_keeps_geometry_out_of_policy_readable_tokens(real_modules):
+    model = make_model(real_modules, action_conditioning=False).eval()
+    states = prepare_states(model)
+    base, full = masks(model, states)
+    vae_len = states["video"]["tokens"].shape[1]
+    dino_len = states["dino"]["tokens"].shape[1]
+    geometry_start = base.shape[0]
+    geometry_current_end = geometry_start + states["geometry"]["meta"]["tokens_per_frame"]
+    vae_current = states["video"]["meta"]["tokens_per_frame"]
+    dino_current = states["dino"]["meta"]["tokens_per_frame"]
+    policy_current_indices = list(range(vae_current)) + list(
+        range(vae_len, vae_len + dino_current)
+    )
+    assert not full[policy_current_indices, geometry_start:geometry_current_end].any()
+
+
 def test_original_action_helpers_work_without_depth_and_cache_matches(real_modules):
     model = make_model(real_modules).eval()
     sample = small_sample()
@@ -205,9 +226,60 @@ def test_original_action_helpers_work_without_depth_and_cache_matches(real_modul
     cache = model._prefill_action_static_cache(
         first_frame_vae_latents=args["first_frame_vae_latents"],
         first_frame_dino_latents=args["first_frame_dino_latents"],
+        current_geometry=None,
         latents_action=args["latents_action"], context_video=args["context"],
         context_video_mask=args["context_mask"], context_dino=args["context"],
         context_dino_mask=args["context_mask"], fuse_vae_embedding_in_latents=True)
+    cached = model._predict_action_noise_with_static_cache(
+        latents_action=args["latents_action"], timestep_action=args["timestep_action"],
+        context_action=args["context"], context_action_mask=args["context_mask"],
+        static_kv_cache=cache[0], attention_mask=cache[1], static_seq_len=cache[2])
+    assert torch.allclose(uncached, cached, atol=2e-6, rtol=2e-6)
+
+
+def test_current_geometry_conditions_action_without_future_depth_leakage(real_modules):
+    model = make_model(real_modules, action_conditioning=True).eval()
+    sample = small_sample()
+    states = prepare_states(model)
+    base, full = masks(model, states)
+    action_start = states["video"]["tokens"].shape[1] + states["dino"]["tokens"].shape[1]
+    geometry_start = base.shape[0]
+    geometry_tokens_per_frame = states["geometry"]["meta"]["tokens_per_frame"]
+    assert full[action_start:base.shape[0], geometry_start:geometry_start + geometry_tokens_per_frame].all()
+    assert not full[action_start:base.shape[0], geometry_start + geometry_tokens_per_frame:].any()
+
+    with torch.no_grad():
+        initial = call_mot(model, states, full)["action"]
+        future_changed = {name: dict(state) for name, state in states.items()}
+        future_changed["geometry"]["tokens"] = states["geometry"]["tokens"].clone()
+        future_changed["geometry"]["tokens"][:, geometry_tokens_per_frame:] += 100
+        no_future_leak = call_mot(model, future_changed, full)["action"]
+        current_changed = {name: dict(state) for name, state in states.items()}
+        current_changed["geometry"]["tokens"] = states["geometry"]["tokens"].clone()
+        current_changed["geometry"]["tokens"][:, :geometry_tokens_per_frame] += 10
+        with_current_depth = call_mot(model, current_changed, full)["action"]
+    assert torch.allclose(initial, no_future_leak, atol=2e-6, rtol=2e-6)
+    assert not torch.allclose(initial, with_current_depth, atol=1e-7, rtol=1e-7)
+
+    args = dict(
+        first_frame_vae_latents=sample["vae_latents"][:, :, :1],
+        first_frame_dino_latents=sample["dino_latents"][:, :, :1],
+        latents_action=sample["action"],
+        timestep_action=torch.tensor([500.]),
+        context=sample["context"], context_mask=sample["context_mask"],
+        fuse_vae_embedding_in_latents=True,
+        current_geometry=sample["geometry"][:, :, :1],
+    )
+    uncached = model._predict_action_noise(**args)
+    cache = model._prefill_action_static_cache(
+        first_frame_vae_latents=args["first_frame_vae_latents"],
+        first_frame_dino_latents=args["first_frame_dino_latents"],
+        current_geometry=args["current_geometry"],
+        latents_action=args["latents_action"],
+        context_video=args["context"], context_video_mask=args["context_mask"],
+        context_dino=args["context"], context_dino_mask=args["context_mask"],
+        fuse_vae_embedding_in_latents=True,
+    )
     cached = model._predict_action_noise_with_static_cache(
         latents_action=args["latents_action"], timestep_action=args["timestep_action"],
         context_action=args["context"], context_action_mask=args["context_mask"],
@@ -235,10 +307,14 @@ def test_four_expert_checkpoint_roundtrip_and_baseline_init(real_modules, tmp_pa
         restored.load_checkpoint(path)
 
 
-@pytest.mark.parametrize("task,size,tokens", [
-    ("libero_geometry_mot", [56, 112], 3528),
+@pytest.mark.parametrize("task,size,tokens,action_conditioning,history_conditioning", [
+    ("libero_geometry_mot", [56, 112], 3528, True, True),
+    ("libero_geometry_mot_ablation_a", [56, 112], 3528, False, False),
+    ("libero_geometry_mot_ablation_b", [56, 112], 3528, True, False),
     ("robotwin_geometry_mot", [96, 80], 4320)])
-def test_new_tasks_resolve_and_preserve_original_components(task, size, tokens):
+def test_new_tasks_resolve_and_preserve_original_components(
+    task, size, tokens, action_conditioning=None, history_conditioning=None
+):
     with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base="1.3"):
         cfg = compose(config_name="train", overrides=[f"task={task}"])
     resolved = OmegaConf.to_container(cfg, resolve=True)
@@ -248,6 +324,10 @@ def test_new_tasks_resolve_and_preserve_original_components(task, size, tokens):
     assert 9 * (size[0] // 4) * (size[1] // 4) == tokens
     assert cfg.batch_size * cfg.gradient_accumulation_steps == 16
     assert resolved["model"]["geometry_config"]["use_gradient_checkpointing"] is True
+    if action_conditioning is not None:
+        assert cfg.model.geometry_config.action_conditioning is action_conditioning
+        assert cfg.model.geometry_config.history_conditioning is history_conditioning
+        assert cfg.model.semantic_history_config.geometry_history_enabled is history_conditioning
 
 
 def test_geometry_patch_codec_uses_independent_blocks_and_rejects_bad_shapes(real_modules):
@@ -257,9 +337,10 @@ def test_geometry_patch_codec_uses_independent_blocks_and_rejects_bad_shapes(rea
     out = geo.post_dit(states["geometry"]["tokens"], states["geometry"])
     assert out.shape == (1, 1, 9, 4, 8)
     assert geo.blocks[0] is not dino.blocks[0]
-    with pytest.raises(ValueError, match="no clean"):
-        geo.pre_dit(torch.rand(1, 1, 9, 4, 8), torch.tensor([500.]), torch.rand(1, 3, 8),
-                    fuse_vae_embedding_in_latents=True)
+    clean_first = geo.pre_dit(
+        torch.rand(1, 1, 9, 4, 8), torch.tensor([500.]), torch.rand(1, 3, 8),
+        fuse_vae_embedding_in_latents=True)
+    assert clean_first["tokens"].shape[1] == 9 * 2 * 4
     with pytest.raises(ValueError):
         geo.pre_dit(torch.rand(1, 1, 9, 3, 8), torch.tensor([500.]), torch.rand(1, 3, 8))
 

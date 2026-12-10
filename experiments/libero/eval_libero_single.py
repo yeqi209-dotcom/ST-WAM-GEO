@@ -10,6 +10,7 @@ from typing import Any, Optional
 import hydra
 import numpy as np
 import torch
+import torch.nn.functional as F
 from accelerate import PartialState
 from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
@@ -41,6 +42,7 @@ from experiments.libero.libero_utils import (
     get_libero_dummy_action,
     get_libero_env,
     get_libero_image,
+    get_libero_metric_depth_pair,
     invert_gripper_action,
     quat2axisangle,
     save_prediction_video,
@@ -281,6 +283,31 @@ def _obs_to_model_input(
     return x, proprio, imgs
 
 
+def _obs_to_model_geometry(
+    obs: dict,
+    sim,
+    cfg: DictConfig,
+    device: str,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Build the normalized two-camera depth mosaic used by the geometry expert."""
+    geometry_size = [int(value) for value in cfg.data.train.geometry_size]
+    if len(geometry_size) != 2 or geometry_size[1] % 2:
+        raise ValueError(f"geometry_size must be [H, even W], got {geometry_size}.")
+    max_depth = float(cfg.data.train.geometry_max_depth)
+    if max_depth <= 0:
+        raise ValueError(f"geometry_max_depth must be positive, got {max_depth}.")
+    depth_views = get_libero_metric_depth_pair(obs, sim)
+    resized_views = F.interpolate(
+        torch.from_numpy(depth_views).unsqueeze(1),
+        size=(geometry_size[0], geometry_size[1] // 2),
+        mode="nearest",
+    )
+    depth_mosaic = torch.cat([resized_views[0], resized_views[1]], dim=-1)
+    normalized = depth_mosaic.clamp(0.0, max_depth) / max_depth
+    return normalized.to(device=device, dtype=dtype).unsqueeze(0)
+
+
 def _extract_sim_state(obs: dict) -> np.ndarray:
     """Build simulator state from current observation.
 
@@ -382,6 +409,19 @@ def _select_history_video(history_frames: list[torch.Tensor], offsets: list[int]
     return torch.stack(selected, dim=0)
 
 
+def _select_history_geometry(
+    history_frames: list[torch.Tensor], offsets: list[int]
+) -> torch.Tensor:
+    if len(history_frames) == 0:
+        raise ValueError("Cannot build geometry history from an empty frame buffer.")
+    latest_idx = len(history_frames) - 1
+    selected = [
+        history_frames[max(0, min(latest_idx, latest_idx + int(offset)))][0]
+        for offset in offsets
+    ]
+    return torch.stack(selected, dim=0).unsqueeze(0).unsqueeze(0)
+
+
 def _frame_to_rgb_array(frame: Any) -> np.ndarray:
     if isinstance(frame, dict):
         images = []
@@ -441,6 +481,8 @@ def _predict_action_chunk(
     input_h: int,
     model_device: str,
     history_video: Optional[torch.Tensor] = None,
+    current_geometry: Optional[torch.Tensor] = None,
+    history_geometry: Optional[torch.Tensor] = None,
 ) -> tuple[np.ndarray, dict, Optional[list[Image.Image]]]:
     num_inference_steps_cfg = cfg.EVALUATION.get("num_inference_steps", None)
     if num_inference_steps_cfg is None:
@@ -479,6 +521,10 @@ def _predict_action_chunk(
     }
     if history_video is not None:
         infer_kwargs["history_video"] = history_video
+    if current_geometry is not None:
+        infer_kwargs["current_geometry"] = current_geometry
+    if history_geometry is not None:
+        infer_kwargs["history_geometry"] = history_geometry
     visualize_future_video = bool(cfg.EVALUATION.get("visualize_future_video", False))
     predicted_future_frames = None
     if visualize_future_video:
@@ -556,6 +602,13 @@ def run_single_episode(
     history_offsets = _get_history_frame_offsets(model) if use_history_intent else []
     max_history_frames = 1 + max([max(0, -int(offset)) for offset in history_offsets], default=0)
     history_frames: list[torch.Tensor] = []
+    geometry_action_conditioning = bool(getattr(model, "geometry_action_conditioning", False))
+    geometry_history_conditioning = bool(getattr(model, "geometry_history_conditioning", False))
+    geometry_offsets = history_offsets if geometry_history_conditioning else []
+    max_geometry_history_frames = 1 + max(
+        [max(0, -int(offset)) for offset in geometry_offsets], default=0
+    )
+    geometry_history_frames: list[torch.Tensor] = []
 
     t = 0
     done = False
@@ -581,10 +634,28 @@ def run_single_episode(
             if len(history_frames) > max_history_frames:
                 del history_frames[: len(history_frames) - max_history_frames]
 
+        if geometry_action_conditioning:
+            current_geometry = _obs_to_model_geometry(
+                obs, env.sim, cfg, device=model_device, dtype=model.torch_dtype
+            )
+            if geometry_history_conditioning:
+                geometry_history_frames.append(current_geometry.squeeze(0).detach())
+                if len(geometry_history_frames) > max_geometry_history_frames:
+                    del geometry_history_frames[
+                        : len(geometry_history_frames) - max_geometry_history_frames
+                    ]
+        else:
+            current_geometry = None
+
         if len(pending_actions) == 0:
             history_video = (
                 _select_history_video(history_frames, history_offsets)
                 if use_history_intent
+                else None
+            )
+            history_geometry = (
+                _select_history_geometry(geometry_history_frames, geometry_offsets)
+                if geometry_history_conditioning
                 else None
             )
             action_chunk, imgs, predicted_future_frames = _predict_action_chunk(
@@ -598,6 +669,8 @@ def run_single_episode(
                 input_h=input_h,
                 model_device=model_device,
                 history_video=history_video,
+                current_geometry=current_geometry,
+                history_geometry=history_geometry,
             )
             if predicted_future_frames is not None:
                 current_replan_idx += 1
@@ -695,7 +768,10 @@ def run_single_task(
     input_h: int,
     model_device: str,
 ) -> dict:
-    env, task_description = get_libero_env(task, LIBERO_ENV_RESOLUTION, cfg.get("seed"))
+    use_geometry = bool(getattr(model, "geometry_action_conditioning", False))
+    env, task_description = get_libero_env(
+        task, LIBERO_ENV_RESOLUTION, cfg.get("seed"), camera_depths=use_geometry
+    )
     visualize_future_video = bool(cfg.EVALUATION.get("visualize_future_video", False))
     results = {
         "successes": 0,
