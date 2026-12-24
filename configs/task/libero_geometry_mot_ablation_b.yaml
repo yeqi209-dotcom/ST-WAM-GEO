@@ -1,6 +1,6 @@
+# @package _global_
 # B: future simulator-depth supervision plus clean current-depth action
 # conditioning. CAIR keeps its baseline DINO history and receives no depth history.
-# @package _global_
 defaults:
   - libero_geometry_mot
   - _self_

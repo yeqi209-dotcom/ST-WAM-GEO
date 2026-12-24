@@ -52,6 +52,7 @@ from fastwam.datasets.lerobot.processors.fastwam_processor import FastWAMProcess
 from fastwam.datasets.lerobot.utils.normalizer import load_dataset_stats_from_json
 from fastwam.utils.pytorch_utils import set_global_seed
 from fastwam.datasets.lerobot.robot_video_dataset import DEFAULT_PROMPT
+from fastwam.datasets.geometry_latents import observation_depth
 from libero.libero import benchmark
 from experiments.libero.action_ensembler import ActionEnsembler
 
@@ -298,6 +299,10 @@ def _obs_to_model_geometry(
     if max_depth <= 0:
         raise ValueError(f"geometry_max_depth must be positive, got {max_depth}.")
     depth_views = get_libero_metric_depth_pair(obs, sim)
+    if cfg.data.train.get("geometry_cache_mode", "window") in {"latent", "observations"}:
+        mosaic = torch.cat(torch.from_numpy(depth_views).unbind(0), dim=-1)[None]
+        depth = observation_depth(mosaic, geometry_size, max_depth)
+        return depth.to(device=device, dtype=dtype).unsqueeze(0)
     resized_views = F.interpolate(
         torch.from_numpy(depth_views).unsqueeze(1),
         size=(geometry_size[0], geometry_size[1] // 2),

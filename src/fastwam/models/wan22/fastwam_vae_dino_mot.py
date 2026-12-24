@@ -22,6 +22,8 @@ from .dino_encoder import DinoVideoEncoder
 from .dino_intent import DINOHistoryIntentResampler
 from .dino_video_dit import DinoVideoDiT
 from .geometry_head import GeometryAuxiliaryHead
+from .geometry_latent_head import GeoLatentHead
+from .geometry_observation import GeoObsEncoder
 from .geometry_video_dit import GeometryVideoDiT
 from .helpers.loader import load_wan22_ti2v_5b_components
 from .mot import MoT
@@ -196,8 +198,8 @@ class FastWAMVAEDinoMoT(nn.Module):
         }
         self.geometry_mode = str(self.geometry_config.get("mode", "auxiliary")).lower()
         self.geometry_config["mode"] = self.geometry_mode
-        if self.geometry_mode not in {"auxiliary", "expert"}:
-            raise ValueError("geometry_config.mode must be 'auxiliary' or 'expert'.")
+        if self.geometry_mode not in {"auxiliary", "expert", "latent_aux"}:
+            raise ValueError("Unsupported geometry_config.mode: " + self.geometry_mode)
         self.geometry_enabled = bool(self.geometry_config.get("enabled", False))
         self.geometry_action_conditioning = bool(
             self.geometry_config.get("action_conditioning", False)
@@ -241,11 +243,31 @@ class FastWAMVAEDinoMoT(nn.Module):
                 "Geometry supervision requires `dino_future_mode='predict'` "
                 "for the joint future representation objective."
             )
-        if self.geometry_enabled and self.loss_lambda_geometry <= 0:
+        self.geometry_observation = None
+        self.latent_geometry = self.geometry_enabled and self.geometry_mode == "latent_aux"
+        self.geometry_prediction = self.geometry_enabled and (
+            not self.latent_geometry or self.geometry_config.get("predict_future", True)
+        )
+        if self.geometry_prediction and self.loss_lambda_geometry <= 0:
             raise ValueError(
                 "`loss.lambda_geometry` must be positive when geometry supervision is enabled."
             )
         self.geometry_head = None
+        if self.latent_geometry:
+            if self.geometry_action_conditioning:
+                self.geometry_observation = GeoObsEncoder(
+                    self.text_dim, int(self.geometry_config.get("hidden_dim", 256))
+                ).to(device=self.device, dtype=torch_dtype)
+            if self.geometry_prediction:
+                if self.vae.temporal_downsample_factor != 4 or video_expert.patch_size[0] != 1:
+                    raise ValueError("Depth latent supervision requires Wan VAE temporal stride 4 and patch T=1.")
+                self.geometry_head = GeoLatentHead(
+                    video_expert.hidden_dim, dino_video_expert.hidden_dim, action_expert.hidden_dim,
+                    self.vae.z_dim, video_expert.patch_size[1:],
+                    **self.geometry_config.get("prediction_head", {}),
+                ).to(device=self.device, dtype=torch_dtype)
+            elif self.loss_lambda_geometry != 0:
+                raise ValueError("Set lambda_geometry=0 when predict_future=false.")
         if self.geometry_enabled and self.geometry_mode == "auxiliary":
             if self.geometry_config["decoder_type"] != "spatial_conv2d":
                 raise ValueError("Supported geometry decoder_type: spatial_conv2d.")
@@ -651,6 +673,19 @@ class FastWAMVAEDinoMoT(nn.Module):
             torch.cat([context_mask, intent_mask], dim=1),
         )
 
+    def _append_geometry_context(self, context, context_mask, current):
+        if current is None:
+            raise ValueError("Action conditioning requires current_geometry.")
+        if current.ndim == 3:
+            current = current.unsqueeze(0)
+        if current.ndim == 4:
+            current = current.unsqueeze(2)
+        if current.ndim != 5 or current.shape[2] != 1 or current.shape[0] != context.shape[0]:
+            raise ValueError("Expected only current_geometry [B,1,1,H,W].")
+        tokens, valid = self.geometry_observation(current.to(device=self.device, dtype=self.torch_dtype))
+        tokens = self.geometry_observation.project(tokens).to(context)
+        return torch.cat((context, tokens), dim=1), torch.cat((context_mask, valid), dim=1)
+
     def _encode_history_intent(self, history_latents: torch.Tensor) -> torch.Tensor:
         if self.intent_encoder is None:
             raise ValueError("`intent_encoder` is not enabled for this model.")
@@ -797,14 +832,15 @@ class FastWAMVAEDinoMoT(nn.Module):
         else:
             self._validate_dino_latent_shape(history_latents)
         geometry_tokens = None
+        geometry_mask = None
         geometry_tokens_per_frame = None
         if self.semantic_history_encoder.history_geometry_in is not None:
             if history_geometry is None:
                 raise ValueError(
                     "Geometry history is required by semantic_history_config.geometry_history_enabled."
                 )
-            if self.geometry_video_expert is None:
-                raise ValueError("Geometry history encoding requires the fourth geometry expert.")
+            if self.geometry_video_expert is None and self.geometry_observation is None:
+                raise ValueError("Missing geometry history encoder.")
             if history_geometry.ndim != 5 or history_geometry.shape[1] != 1:
                 raise ValueError(
                     "`history_geometry` must be [B,1,T,H,W], "
@@ -817,18 +853,17 @@ class FastWAMVAEDinoMoT(nn.Module):
                     "Geometry history temporal length does not match "
                     "semantic_history_config.history_offsets."
                 )
-            geometry_timestep = torch.zeros(
-                (batch_size,), device=self.device, dtype=self.torch_dtype
-            )
-            geometry_history_pre = self.geometry_video_expert.pre_dit(
-                x=history_geometry.to(device=self.device, dtype=self.torch_dtype, non_blocking=True),
-                timestep=geometry_timestep,
-                context=context,
-                context_mask=context_mask,
-                fuse_vae_embedding_in_latents=False,
-            )
-            geometry_tokens = geometry_history_pre["tokens"]
-            geometry_tokens_per_frame = int(geometry_history_pre["meta"]["tokens_per_frame"])
+            history_geometry = history_geometry.to(device=self.device, dtype=self.torch_dtype, non_blocking=True)
+            if self.latent_geometry:
+                geometry_tokens, geometry_mask = self.geometry_observation(history_geometry)
+                geometry_tokens_per_frame = geometry_tokens.shape[1] // history_geometry.shape[2]
+            else:
+                history_pre = self.geometry_video_expert.pre_dit(
+                    x=history_geometry, timestep=history_geometry.new_zeros(batch_size),
+                    context=context, context_mask=context_mask, fuse_vae_embedding_in_latents=False,
+                )
+                geometry_tokens = history_pre["tokens"]
+                geometry_tokens_per_frame = int(history_pre["meta"]["tokens_per_frame"])
         elif history_geometry is not None:
             raise ValueError(
                 "`history_geometry` was provided but "
@@ -849,6 +884,7 @@ class FastWAMVAEDinoMoT(nn.Module):
             ),
             history_geometry_tokens=geometry_tokens,
             geometry_history_tokens_per_frame=geometry_tokens_per_frame,
+            **({"history_geometry_mask": geometry_mask} if geometry_mask is not None else {}),
         )
 
     @torch.no_grad()
@@ -1299,7 +1335,16 @@ class FastWAMVAEDinoMoT(nn.Module):
                     f"mask_T={image_is_pad.shape[1]}, video_T={video_frame_count}."
                 )
 
-        if self.geometry_enabled:
+        if self.latent_geometry:
+            if self.geometry_observation is not None:
+                context_action, context_action_mask = self._append_geometry_context(
+                    context_action, context_action_mask, sample.get("current_geometry")
+                )
+            if self.geometry_prediction and (
+                sample.get("future_geometry_latents") is None or sample.get("future_geometry_valid") is None
+            ):
+                raise ValueError("Missing future_geometry_latents or future_geometry_valid.")
+        elif self.geometry_enabled:
             if geometry is None:
                 raise ValueError(
                     "Geometry supervision is enabled, but the batch has no `geometry`/`depth` target. "
@@ -1388,7 +1433,8 @@ class FastWAMVAEDinoMoT(nn.Module):
                     "`history_geometry` batch/time dimensions must match the action batch and "
                     f"configured offsets, got shape={tuple(history_geometry.shape)}."
                 )
-            if geometry is None or tuple(history_geometry.shape[-2:]) != tuple(geometry.shape[-2:]):
+            obs = sample["current_geometry"] if self.latent_geometry else geometry
+            if obs is None or tuple(history_geometry.shape[-2:]) != tuple(obs.shape[-2:]):
                 raise ValueError("`history_geometry` spatial dimensions must match geometry targets.")
             history_geometry = history_geometry.to(
                 device=self.device, dtype=torch.float32, non_blocking=True
@@ -1798,7 +1844,15 @@ class FastWAMVAEDinoMoT(nn.Module):
             geometry_weight = self.train_video_scheduler.training_weight(timestep_video).to(
                 device=loss_geometry_per_sample.device, dtype=loss_geometry_per_sample.dtype)
             loss_geometry = (loss_geometry_per_sample * geometry_weight).mean()
-        elif self.geometry_enabled:
+        elif self.latent_geometry and self.geometry_prediction:
+            pred_geometry = self.geometry_head(
+                tokens_out, vae_pre["meta"], dino_pre["meta"],
+                timestep_video, timestep_action, action_is_pad,
+            )
+            loss_geometry = self.geometry_head.loss(
+                pred_geometry, sample["future_geometry_latents"], sample["future_geometry_valid"], image_is_pad
+            )
+        elif self.geometry_prediction:
             geometry_grid_size = tuple(int(v) for v in dino_pre["meta"]["grid_size"])
             pred_geometry = self.geometry_head(
                 tokens=tokens_out["dino"],
@@ -1853,6 +1907,8 @@ class FastWAMVAEDinoMoT(nn.Module):
                 raise ValueError(
                     "`current_geometry` was provided, but geometry action conditioning is disabled."
                 )
+            return None
+        if self.latent_geometry:
             return None
         if self.geometry_video_expert is None:
             raise ValueError("Geometry action conditioning requires the fourth geometry expert.")
@@ -2396,6 +2452,13 @@ class FastWAMVAEDinoMoT(nn.Module):
                 intent_tokens=semantic_tokens,
             )
 
+        if self.geometry_observation is not None:
+            context_action, context_action_mask = self._append_geometry_context(
+                context_action, context_action_mask, current_geometry
+            )
+            # Only the current video and DINO streams belong in the MoT cache.
+            current_geometry = None
+
         static_kv_cache = None
         static_attention_mask = None
         static_seq_len = None
@@ -2503,6 +2566,8 @@ class FastWAMVAEDinoMoT(nn.Module):
         if self.semantic_history_encoder is not None:
             payload["semantic_history_encoder"] = self.semantic_history_encoder.adapter_state_dict()
             payload["semantic_history_config"] = self.semantic_history_config
+        if self.geometry_observation is not None:
+            payload["geometry_observation"] = self.geometry_observation.state_dict()
         if self.geometry_head is not None:
             payload["geometry_head"] = self.geometry_head.state_dict()
         if optimizer is not None:
@@ -2594,6 +2659,16 @@ class FastWAMVAEDinoMoT(nn.Module):
             )
 
     def _validate_checkpoint_geometry_config(self, checkpoint: dict[str, Any]) -> None:
+        config = dict(checkpoint.get("geometry_config") or {})
+        if self.latent_geometry or config.get("mode") == "latent_aux":
+            if not self.latent_geometry or config != self.geometry_config:
+                raise ValueError("Incompatible latent_aux checkpoint/configuration.")
+            for name in ("geometry_observation", "geometry_head", "semantic_history_encoder", "proprio_encoder"):
+                if (getattr(self, name) is not None) != (name in checkpoint):
+                    raise ValueError(f"Missing or unexpected latent_aux checkpoint component: {name}")
+            if set(checkpoint["mot"]) != set(self.mot.state_dict()):
+                raise ValueError("Incomplete or unexpected three-expert MoT weights.")
+            return
         if self.geometry_enabled and self.geometry_mode == "expert":
             geometry_keys = {k for k in checkpoint.get("mot", {}) if k.startswith("mixtures.geometry.")}
             expected = {k for k in self.mot.state_dict() if k.startswith("mixtures.geometry.")}
@@ -2720,6 +2795,8 @@ class FastWAMVAEDinoMoT(nn.Module):
                     "FastWAMVAEDinoMoT semantic_history_encoder is enabled, but checkpoint has no "
                     "semantic_history_encoder weights; keeping randomly initialized adapter."
                 )
+        if self.geometry_observation is not None:
+            self.geometry_observation.load_state_dict(payload["geometry_observation"], strict=True)
         if self.geometry_head is not None:
             if "geometry_head" in payload:
                 self.geometry_head.load_state_dict(payload["geometry_head"], strict=True)

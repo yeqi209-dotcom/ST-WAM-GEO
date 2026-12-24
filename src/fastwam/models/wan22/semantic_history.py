@@ -426,6 +426,7 @@ class QwenDINOHistoryActionAdapter(nn.Module):
         history_vae_latents: Optional[torch.Tensor] = None,
         history_geometry_tokens: Optional[torch.Tensor] = None,
         geometry_history_tokens_per_frame: Optional[int] = None,
+        history_geometry_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         qwen_hidden, attention_mask = self.encode_qwen_hidden(prompts, semantic_image)
         qwen_tokens = self._resample_qwen(qwen_hidden, attention_mask)
@@ -463,11 +464,17 @@ class QwenDINOHistoryActionAdapter(nn.Module):
             history_tokens = torch.cat((history_tokens, geometry_tokens), dim=1)
         elif self.history_geometry_in is not None:
             raise ValueError("Geometry history features are required by this adapter.")
+        key_padding_mask = None
+        if history_geometry_mask is not None:
+            if history_geometry_tokens is None or history_geometry_mask.shape != history_geometry_tokens.shape[:2]:
+                raise ValueError("Geometry mask must align with the history tokens.")
+            prefix = history_tokens.shape[1] - history_geometry_mask.shape[1]
+            key_padding_mask = torch.nn.functional.pad(~history_geometry_mask.bool(), (prefix, 0), value=False)
         x = qwen_tokens
         for layer in self.fusion_layers:
             q = layer["q_norm"](x)
             h = layer["h_norm"](history_tokens)
-            y, _ = layer["attn"](query=q, key=h, value=h, need_weights=False)
+            y, _ = layer["attn"](query=q, key=h, value=h, key_padding_mask=key_padding_mask, need_weights=False)
             x = x + y
             x = x + layer["ffn"](x)
         return self.out(self.out_norm(x))

@@ -16,6 +16,7 @@ from .base_lerobot_dataset import BaseLerobotDataset
 from .utils.normalizer import save_dataset_stats_to_json, load_dataset_stats_from_json
 from ..dataset_utils import ResizeSmallestSideAspectPreserving, CenterCrop, Normalize
 from ..geometry_targets import load_geometry_window
+from ..geometry_latents import geometry_spec, load_geometry_latent, observation_depth
 from fastwam.utils.logging_config import get_logger
 from fastwam.utils import misc, pytorch_utils
 from accelerate import PartialState
@@ -75,6 +76,9 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         geometry_frame_cache_path: Optional[str] = None,
         load_history_geometry: bool = False,
         history_geometry_frame_offsets: Optional[list[int]] = None,
+        geometry_bounds=None,
+        geometry_vae_id=None,
+        geometry_valid_cache_path=None,
     ):
         self.lerobot_dataset = BaseLerobotDataset(
             dataset_dirs=dataset_dirs,
@@ -159,11 +163,18 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         self.geometry_cache_dir = geometry_cache_dir
         self.geometry_cache_required = bool(geometry_cache_required)
         self.geometry_cache_mode = str(geometry_cache_mode).strip().lower()
-        if self.geometry_cache_mode != "window":
-            raise ValueError(
-                "`geometry_cache_mode` currently supports only 'window'; one cache file "
-                "must contain the geometry sequence for one training sample."
-            )
+        if self.geometry_cache_mode not in {"window", "latent", "observations"}:
+            raise ValueError("Unknown geometry cache mode.")
+        self.geometry_valid_cache_path = geometry_valid_cache_path
+        self._geometry_valid_mmap = None
+        self.geometry_spec = None
+        if self.geometry_enabled and self.geometry_cache_mode != "window":
+            if not geometry_frame_cache_path or geometry_normalize != "unit":
+                raise ValueError("Latent geometry tasks require a metric frame bank and unit observations.")
+            if self.geometry_cache_mode == "latent":
+                self.geometry_spec = geometry_spec(
+                    geometry_bounds, video_size, self.video_sample_indices, geometry_vae_id
+                )
         self.geometry_normalize = str(geometry_normalize).strip().lower()
         if self.geometry_normalize not in {"none", "unit"}:
             raise ValueError(
@@ -194,7 +205,7 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         self._geometry_frame_mmap_shape = None
         if self.geometry_enabled and self.geometry_size[0] * video_size[1] != self.geometry_size[1] * video_size[0]:
             raise ValueError("`geometry_size` must preserve the RGB `video_size` aspect ratio.")
-        if self.geometry_enabled and (
+        if self.geometry_enabled and self.geometry_cache_mode != "observations" and (
             self.geometry_cache_dir is None or str(self.geometry_cache_dir).strip() == ""
         ):
             raise ValueError(
@@ -332,7 +343,7 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         return self._get_global_indices_for_offsets(idx, self.history_geometry_frame_offsets)
 
     def _open_geometry_frame_mmap(self) -> None:
-        if self._geometry_frame_mmap is not None or not self.load_history_geometry:
+        if self._geometry_frame_mmap is not None:
             return
         path = str(self.geometry_frame_cache_path)
         if not os.path.isfile(path):
@@ -345,7 +356,15 @@ class RobotVideoDataset(torch.utils.data.Dataset):
                 f"Geometry frame cache has {frame_bank.shape[0]} frames, "
                 f"but the configured LeRobot dataset has {len(self.lerobot_dataset)}."
             )
-        if tuple(frame_bank.shape[-2:]) != tuple(self.geometry_size):
+        if self.geometry_valid_cache_path:
+            self._geometry_valid_mmap = np.load(self.geometry_valid_cache_path, mmap_mode="r", allow_pickle=False)
+            if self._geometry_valid_mmap.shape != frame_bank.shape:
+                raise ValueError("Depth validity bank shape mismatch.")
+        if self.geometry_cache_mode != "window" and (
+            frame_bank.shape[2] != 2 * frame_bank.shape[1] or not np.issubdtype(frame_bank.dtype, np.floating)
+        ):
+            raise ValueError("Latent geometry requires two horizontal square views of floating-point metric depth.")
+        if self.geometry_cache_mode == "window" and tuple(frame_bank.shape[-2:]) != tuple(self.geometry_size):
             raise ValueError(
                 f"Geometry frame cache resolution {frame_bank.shape[-2:]} "
                 f"does not match geometry_size={self.geometry_size}."
@@ -353,11 +372,21 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         self._geometry_frame_mmap = frame_bank
         self._geometry_frame_mmap_shape = tuple(int(value) for value in frame_bank.shape)
 
+    def _observation_geometry(self, indices):
+        self._open_geometry_frame_mmap()
+        depth = torch.from_numpy(np.asarray(self._geometry_frame_mmap[indices], dtype=np.float32))
+        if self._geometry_valid_mmap is not None:
+            valid = torch.as_tensor(self._geometry_valid_mmap[indices])
+            depth = torch.where(torch.isfinite(valid) & (valid > 0), depth, 0.)
+        return observation_depth(depth, self.geometry_size, self.geometry_max_depth).unsqueeze(0)
+
     def _load_history_geometry(self, idx: int) -> Optional[torch.Tensor]:
         if not self.load_history_geometry:
             return None
         self._open_geometry_frame_mmap()
         frame_indices = self._get_history_geometry_global_indices(idx)
+        if self.geometry_cache_mode != "window":
+            return self._observation_geometry(frame_indices)
         total_frames = int(self._geometry_frame_mmap_shape[0])
         if any(frame_idx < 0 or frame_idx >= total_frames for frame_idx in frame_indices):
             raise IndexError(f"History geometry frame indices are outside the cache: {frame_indices}")
@@ -969,7 +998,16 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         }
         if video is not None:
             data["video"] = video
-        if self.geometry_enabled:
+        if self.geometry_enabled and self.geometry_cache_mode != "window":
+            data["current_geometry"] = self._observation_geometry([resolved_sample_idx])
+            if self.geometry_cache_mode == "latent":
+                z, valid = load_geometry_latent(
+                    self.geometry_cache_dir, resolved_sample_idx,
+                    self._get_video_global_indices(resolved_sample_idx), self.geometry_spec,
+                )
+                data["future_geometry_latents"] = z
+                data["future_geometry_valid"] = valid
+        elif self.geometry_enabled:
             geometry, geometry_valid = self._load_geometry_target(
                 resolved_sample_idx,
                 frame_count=video_frame_count,

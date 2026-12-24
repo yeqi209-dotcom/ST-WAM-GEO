@@ -1,0 +1,16 @@
+# @package _global_
+defaults:
+  - libero_geometry_latent_aux
+  - _self_
+
+# N0: same policy inputs, no training-time geometry loss or target cache.
+model:
+  geometry_config:
+    predict_future: false
+  loss:
+    lambda_geometry: 0.0
+data:
+  train:
+    geometry_cache_mode: observations
+    geometry_cache_required: false
+    geometry_cache_dir: null

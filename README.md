@@ -1,8 +1,15 @@
-# ST-WAM
+# ST-WAM-GEO
 
-本目录新增 **geometry 第四个 MoT expert**。实现、数据格式、训练与推理说明请先看
-[GEOMETRY_MOT_README.md](GEOMETRY_MOT_README.md)。新任务为 `libero_geometry_mot`
-和 `robotwin_geometry_mot`；以下保留上游安装、权重与 baseline 说明。
+**LIBERO v2（N1 主方案）**：使用 `task=libero_geometry_latent_aux`。
+Video、DINO 和 Action 保留为三个 MoT expert。当前深度经共享编码器进入动作交叉注意力，
+历史深度与 DINO 一起进入 CAIR。训练时辅助头回归未来真值深度的 Wan VAE latent；
+标准推理只去噪动作，仍需当前和历史深度。服务器准备、缓存生成、N0/N2 消融、训练及评测见
+[LIBERO v2 训练指南](configs/TRAIN_LIBERO_LATENT_AUX.md)。
+旧四专家权重不能直接用于 v2 续训。
+
+**旧版四专家**：`libero_geometry_mot` 和 `robotwin_geometry_mot` 的说明见
+[GEOMETRY_MOT_README.md](GEOMETRY_MOT_README.md)，LIBERO A/B/C 的配置见
+[真值深度与 CAIR 指南](configs/TRAIN_LIBERO_GT_GEOMETRY_CAIR.md)。以下保留上游安装、权重与 baseline 说明。
 
 训练默认只保存 `checkpoints/weights/step_xxxxxx.pt`（`save_accelerate_state=false`），
 不生成 DeepSpeed/Accelerate state。可用 `resume=/path/to/weights/step_xxxxxx.pt`
@@ -131,12 +138,11 @@ environment steps:
 
 ```bash
 export LIBERO_ROOT=/path/to/LIBERO
-python experiments/libero/run_libero_manager.py \
-  task=libero_wan5b_dino_s_aux_mot_short_qwen3vl_hist4_vae_mmap_2cam_224_1e-4 \
-  ckpt=/path/to/checkpoint.pt \
-  EVALUATION.num_trials=50 \
-  EVALUATION.output_dir=./evaluate_results/libero/st_wam \
-  MULTIRUN.num_gpus=8 MULTIRUN.max_tasks_per_gpu=2
+python experiments/libero/run_libero_persistent_pool.py \
+  --config libero_wan5b_dino_s_aux_mot_short_qwen3vl_hist4_vae_mmap_2cam_224_1e-4 \
+  --ckpt /path/to/checkpoint.pt --num-trials 50 --expected-num-tasks 40 \
+  --output-dir ./evaluate_results/libero/st_wam --gpu-ids 0,1,2,3,4,5,6,7 \
+  --workers-per-gpu 1 --extra-override model.dino_video_dit_pretrained_path=null
 ```
 
 `experiments/libero/run_libero_persistent_pool.py` keeps one model instance per

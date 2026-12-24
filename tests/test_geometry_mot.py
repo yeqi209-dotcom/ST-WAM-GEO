@@ -311,9 +311,9 @@ def test_four_expert_checkpoint_roundtrip_and_baseline_init(real_modules, tmp_pa
     ("libero_geometry_mot", [56, 112], 3528, True, True),
     ("libero_geometry_mot_ablation_a", [56, 112], 3528, False, False),
     ("libero_geometry_mot_ablation_b", [56, 112], 3528, True, False),
-    ("robotwin_geometry_mot", [96, 80], 4320)])
+    ("robotwin_geometry_mot", [96, 80], 4320, None, None)])
 def test_new_tasks_resolve_and_preserve_original_components(
-    task, size, tokens, action_conditioning=None, history_conditioning=None
+    task, size, tokens, action_conditioning, history_conditioning
 ):
     with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base="1.3"):
         cfg = compose(config_name="train", overrides=[f"task={task}"])

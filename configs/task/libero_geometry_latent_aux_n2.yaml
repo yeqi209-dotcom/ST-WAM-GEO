@@ -1,0 +1,10 @@
+# @package _global_
+defaults:
+  - libero_geometry_latent_aux
+  - _self_
+
+# N2: add a read-only, detached action stream to the regression head.
+model:
+  geometry_config:
+    prediction_head:
+      use_action_hidden: true
