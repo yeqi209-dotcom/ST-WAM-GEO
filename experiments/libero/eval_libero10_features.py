@@ -48,28 +48,41 @@ def capture_policy(model, layer):
     data = {}
     actual_prefill = model._prefill_action_static_cache
     actual_mot_prefill = model.mot.prefill_static_expert_cache
+    actual_action = model.action_expert.post_dit
+    actual_step = model._predict_action_noise_with_static_cache
+
+    def record_action(x, state):
+        data["action_hidden"] = x.detach()
+        return actual_action(x, state)
+
+    def record_step(**kwargs):
+        data["action_time"] = kwargs["timestep_action"]
+        return actual_step(**kwargs)
 
     def prefill_policy(**kwargs):
         for key in ("first_frame_vae_latents", "first_frame_dino_latents", "context_video",
                     "context_video_mask", "context_dino", "context_dino_mask",
                     "fuse_vae_embedding_in_latents"):
             data[key] = kwargs[key]
+        data["current_geometry"] = kwargs.get("current_geometry")
         return actual_prefill(**kwargs)
 
     def prefill_mot(**kwargs):
         caches = actual_mot_prefill(**kwargs)
-        if tuple(kwargs["static_expert_names"]) != ("video", "dino"):
-            raise ValueError("Expected the four-expert checkpoint's VAE/DINO policy prefix.")
+        if tuple(kwargs["static_expert_names"][:2]) != ("video", "dino"):
+            raise ValueError("Expected VAE/DINO as the first two policy streams.")
         first = kwargs["embeds_all"]["video"].shape[1]
         count = kwargs["embeds_all"]["dino"].shape[1]
         for key in ("k", "v"):
             tensor = caches[layer][key]
-            if tensor.shape[1] != first + count:
+            if tensor.shape[1] < first + count:
                 raise ValueError("DINO K/V bounds do not match the policy cache")
-            data["dino_" + key] = tensor[0, first:].detach().to(device="cpu", copy=True).contiguous()
+            data["dino_" + key] = tensor[0, first:first+count].detach().to(device="cpu", copy=True).contiguous()
         return caches
 
     with patch.object(model, "_prefill_action_static_cache", prefill_policy), \
+            patch.object(model.action_expert, "post_dit", record_action), \
+            patch.object(model, "_predict_action_noise_with_static_cache", record_step), \
             patch.object(model.mot, "prefill_static_expert_cache", prefill_mot):
         yield data
 
@@ -92,7 +105,8 @@ def geometry_sample(model, capture, offsets, geometry_size, seed, steps):
 
     video_x = noise((1, vae.shape[1], 1 + (frames - 1) // temporal_factor, *vae.shape[-2:]))
     dino_x = noise((1, dino.shape[1], frames, *dino.shape[-2:]))
-    geo_x = noise((1, 1, frames, *geometry_size))
+    latent = model.latent_geometry
+    geo_x = None if latent else noise((1, 1, frames, *geometry_size))
     scheduler = model.infer_video_scheduler
     times, deltas = scheduler.build_inference_schedule(steps, vae.device, vae.dtype)
     # One action placeholder satisfies MoT's required expert list. The training mask
@@ -100,7 +114,11 @@ def geometry_sample(model, capture, offsets, geometry_size, seed, steps):
     action = model.action_expert.pre_dit(vae.new_zeros((1, 1, model.action_expert.action_dim)),
                                          vae.new_zeros(1), **video_context)
     mask = None
-    for index, (time, delta) in enumerate(zip(times, deltas)):
+    # N1/N2 read the final, clean visual states after all scheduler updates.
+    schedule = list(zip(times, deltas))
+    if latent:
+        schedule.append((vae.new_zeros(()), None))
+    for index, (time, delta) in enumerate(schedule):
         video_x[:, :, :1] = vae
         dino_x[:, :, :1] = dino
         t = time.reshape(1)
@@ -108,27 +126,56 @@ def geometry_sample(model, capture, offsets, geometry_size, seed, steps):
                                            fuse_vae_embedding_in_latents=capture["fuse_vae_embedding_in_latents"])
         semantic = model.dino_video_expert.pre_dit(dino_x, timestep=t, **dino_context,
                                                     fuse_vae_embedding_in_latents=True)
-        geo = model.geometry_video_expert.pre_dit(geo_x, timestep=t, **video_context)
-        states = dict(video=video, dino=semantic, action=action, geometry=geo)
+        states = dict(video=video, dino=semantic, action=action)
+        if not latent:
+            current = capture.get("current_geometry")
+            if current is not None:
+                geo_x[:, :, 0] = current.reshape_as(geo_x[:, :, 0])
+            geo = model.geometry_video_expert.pre_dit(
+                geo_x, timestep=t, **video_context, fuse_vae_embedding_in_latents=True
+            )
+            states["geometry"] = geo
         if mask is None:
             sizes = dict(vae_seq_len=video["tokens"].shape[1], dino_seq_len=semantic["tokens"].shape[1],
                          vae_tokens_per_frame=video["meta"]["tokens_per_frame"],
                          dino_tokens_per_frame=semantic["meta"]["tokens_per_frame"])
             base = model._build_tribranch_attention_mask(**sizes, action_seq_len=1, device=vae.device)
-            mask = model._extend_geometry_attention_mask(base, **sizes, geometry_seq_len=geo["tokens"].shape[1])
+            mask = base if latent else model._extend_geometry_attention_mask(
+                base, **sizes, geometry_seq_len=geo["tokens"].shape[1],
+                geometry_tokens_per_frame=geo["meta"]["tokens_per_frame"],
+                action_conditioning=model.geometry_action_conditioning,
+            )
         hidden = model.mot(embeds_all={k: v["tokens"] for k, v in states.items()},
                            freqs_all={k: v["freqs"] for k, v in states.items()},
                            t_mod_all={k: v["t_mod"] for k, v in states.items()},
                            context_all={k: {"context": v["context"], "mask": v["context_mask"]}
                                         for k, v in states.items()}, attention_mask=mask)
-        geo_x = scheduler.step(model.geometry_video_expert.post_dit(hidden["geometry"], geo), delta, geo_x)
-        if index + 1 < steps:
+        if delta is None:
+            break
+        if not latent:
+            geo_x = scheduler.step(model.geometry_video_expert.post_dit(hidden["geometry"], geo), delta, geo_x)
+        if latent or index + 1 < steps:
             video_x = scheduler.step(model.video_expert.post_dit(hidden["video"], video), delta, video_x)
             dino_velocity = model.dino_video_expert.post_dit(hidden["dino"], semantic)
             if dino_velocity.shape != dino_x.shape:
                 raise ValueError("Merged-space DINO predicts patch averages only. Use --geometry-steps 1 "
                                  "to export first-step hidden features and a one-step depth estimate.")
             dino_x = scheduler.step(dino_velocity, delta, dino_x)
+    if latent:
+        from fastwam.datasets.geometry_latents import depth_metres, depth_video
+        hidden["action"] = capture["action_hidden"]
+        z = model.geometry_head(hidden, video["meta"], semantic["meta"], t, capture["action_time"])
+        spec = dict(bounds=model.geometry_config["depth_bounds"], video_size=capture["video_size"])
+        # Never use a future GT window to reconstruct the causal prefix.
+        first, _ = depth_video(capture["current_depth_m"].to(vae.device), spec)
+        prefix = model.vae.encode(first.to(vae), device=vae.device)
+        tail = torch.cat(z.chunk(2, dim=-1), dim=0)
+        decoded = model.vae.decode(torch.cat((prefix, tail), dim=2), device=vae.device)
+        metres = depth_metres(decoded, spec)
+        return dict(predicted_future_depth=torch.cat(metres[:, 1:].unbind(0), dim=-1).cpu(),
+                    predicted_geometry_latents=z[0].cpu(),
+                    predicted_future_dino=dino_x[0, :, 1:].cpu(), future_step_offsets=list(offsets[1:]),
+                    geometry_steps=steps, geometry_seed=seed)
     grid = tuple(int(i) for i in geo["meta"]["grid_size"])
     return dict(geometry_hidden=hidden["geometry"][0].detach().cpu(), geometry_grid_thw=grid,
                 geometry_hidden_timestep=float(times[-1]), geometry_steps=steps, geometry_seed=seed,
@@ -138,6 +185,11 @@ def geometry_sample(model, capture, offsets, geometry_size, seed, steps):
 def load_policy(cfg, ev):
     model = ev.instantiate(cfg.model, model_dtype=ev._mixed_precision_to_model_dtype(cfg.mixed_precision),
                            device=str(cfg.EVALUATION.device))
+    if model.latent_geometry:
+        if model.geometry_head is None or model.dino_video_expert.output_patch_space != "dense":
+            raise ValueError("Depth traces require N1 or N2 with dense DINO output.")
+        ev._load_model_checkpoint(model, str(cfg.ckpt))
+        return model.to(str(cfg.EVALUATION.device)).eval()
     if model.geometry_video_expert is None or model.dino_future_mode != "predict" or model.video_expert.action_conditioned:
         raise ValueError("Select the GEO four-expert future-prediction configuration used in training.")
     validate = model._validate_checkpoint_geometry_config
@@ -174,6 +226,8 @@ def run_task(cfg, ev, utils, model, processor, suite, task_id, out, args, layer,
             raise RuntimeError("Evaluation did not use the expected static action cache.")
         action, imgs, _ = result
         depth_m = metric_depth_pair(kwargs["obs"], env.sim)
+        capture["current_depth_m"] = torch.cat(depth_m.unbind(0), dim=-1)[None]
+        capture["video_size"] = list(cfg.data.train.video_size)
         diagnostic = geometry_sample(model, capture, offsets, tuple(cfg.data.train.geometry_size),
                                      args.geometry_seed + task_id * 100000 + replan, args.geometry_steps)
         # rgb and observed_depth_m use the same native pixel grid and camera order.
@@ -270,6 +324,10 @@ def main():
                     geometry_max_depth=float(cfg.data.train.geometry_max_depth),
                     model_future_step_offsets=offsets[1:], geometry_steps=args.geometry_steps,
                     geometry_base_seed=args.geometry_seed)
+    if model.latent_geometry:
+        metadata.update(geometry_features="clean future Wan depth latents, decoded per camera",
+                        predicted_depth_space="metres", depth_bounds=model.geometry_config["depth_bounds"],
+                        geometry_steps_meaning="diagnostic video/DINO updates only")
     (out / "trace_info.json").write_text(json.dumps(metadata, indent=2) + "\n")
     results = []
     for task_id in range(10):

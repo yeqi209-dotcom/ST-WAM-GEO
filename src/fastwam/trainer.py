@@ -57,6 +57,16 @@ class Wan22Trainer:
             for name, dataset in (("train", train_dataset), ("val", val_dataset)):
                 if dataset is not None and not getattr(dataset, "geometry_enabled", False):
                     raise ValueError(f"Geometry supervision requires data.{name}.geometry_enabled=true.")
+                if dataset is not None and getattr(model, "latent_geometry", False):
+                    expected = "latent" if model.geometry_prediction else "observations"
+                    if dataset.geometry_cache_mode != expected:
+                        raise ValueError(f"data.{name}.geometry_cache_mode must be {expected}.")
+                    if model.geometry_history_conditioning and (
+                        not dataset.load_history_geometry
+                        or dataset.history_geometry_frame_offsets != dataset.history_dino_frame_offsets
+                        or any(i >= 0 for i in dataset.history_geometry_frame_offsets)
+                    ):
+                        raise ValueError("CAIR requires matching, strictly past depth and DINO history.")
         self.mixed_precision = str(cfg.mixed_precision).strip().lower()
         if self.mixed_precision not in {"no", "fp16", "bf16"}:
             raise ValueError(
@@ -109,6 +119,9 @@ class Wan22Trainer:
         geometry_head = getattr(self.model, "geometry_head", None)
         if geometry_head is not None:
             trainable_params.extend(list(geometry_head.parameters()))
+        geometry_observation = getattr(self.model, "geometry_observation", None)
+        if geometry_observation is not None:
+            trainable_params.extend(geometry_observation.parameters())
         self.optimizer = torch.optim.AdamW(
             trainable_params,
             lr=self.learning_rate,
@@ -543,6 +556,9 @@ class Wan22Trainer:
         if geometry_head is not None:
             geometry_head.train()
             geometry_head.requires_grad_(True)
+        geometry_observation = getattr(model, "geometry_observation", None)
+        if geometry_observation is not None:
+            geometry_observation.train().requires_grad_(True)
 
     @staticmethod
     def _to_batched_eval_sample(sample):
@@ -796,7 +812,8 @@ class Wan22Trainer:
                 raise ValueError(f"`sample['image_is_pad']` must be [T] or [B,T], got {tuple(image_is_pad.shape)}")
 
         geometry_fields = {}
-        for key in ("geometry", "geometry_valid"):
+        for key in ("geometry", "geometry_valid", "current_geometry", "history_geometry",
+                    "future_geometry_latents", "future_geometry_valid"):
             value = sample.get(key)
             if value is not None:
                 value = torch.as_tensor(value)
@@ -963,6 +980,13 @@ class Wan22Trainer:
             if getattr(model, "semantic_history_encoder", None) is not None:
                 infer_kwargs["semantic_prompt"] = prompt
 
+            if getattr(model, "geometry_action_conditioning", False):
+                current = sample.get("current_geometry")
+                infer_kwargs["current_geometry"] = (
+                    current[:1] if current is not None else sample["geometry"][:1, :, :1]
+                )
+            if getattr(model, "geometry_history_conditioning", False):
+                infer_kwargs["history_geometry"] = sample["history_geometry"][:1]
             pred = model.infer_action(**infer_kwargs)
             action_metrics = self._compute_eval_action_metrics(sample, pred.get("action"), action)
 

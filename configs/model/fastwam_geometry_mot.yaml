@@ -2,8 +2,9 @@ defaults:
   - fastwam_wan5b_dino_s_aux_mot_short_qwen3vl_hist4
   - _self_
 
-# Independent fourth expert; normalized depth is a training target, not a
-# policy observation. The existing VAE/DINO/action/CAIR settings are retained.
+# Independent fourth expert with future metric-depth supervision. The Ours
+# configuration also conditions actions on clean current depth and gives CAIR
+# aligned historical depth; A/B ablations disable one or both paths.
 dino_future_mode: predict
 geometry_config:
   enabled: true
@@ -14,5 +15,9 @@ geometry_config:
   eps: 1.0e-6
   patch_size: [1, 4, 4]
   use_gradient_checkpointing: ${model.mot_checkpoint_mixed_attn}
+  action_conditioning: false
+  history_conditioning: false
+semantic_history_config:
+  geometry_history_enabled: false
 loss:
   lambda_geometry: 0.05

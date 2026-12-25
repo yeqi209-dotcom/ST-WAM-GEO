@@ -2,6 +2,8 @@
 
 本文给合作者在服务器上直接照做。目标：
 
+**模型方法和数据准备以 [`TRAIN_LIBERO_GT_GEOMETRY_CAIR.md`](TRAIN_LIBERO_GT_GEOMETRY_CAIR.md) 为准。**其中 `libero_geometry_mot` 是 C/Ours，使用 simulator 真值深度作为未来监督、当前动作条件和 CAIR 历史输入。DINO cache 与深度标签只在训练服务器下载/生成，禁止同步到本机开发仓库。本文保留 8×B200 通用训练流程。
+
 1. 使用 LIBERO 四个 suite（spatial / object / goal / 10）联合训练。
 2. 每 3000 steps 保存一次 checkpoint，并输出 loss 曲线。
 3. 尽量吃满 8×B200（180GB）的算力。

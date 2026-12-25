@@ -8,7 +8,8 @@ class GeometryVideoDiT(DinoVideoDiT):
 
     Reuses the generic video DiT implementation, not the DINO encoder or its
     weights. Input/output projections and every transformer block are owned
-    by this expert. All frames are noisy; depth is never a policy condition.
+    by this expert. Future frames are denoised for auxiliary supervision, while
+    a clean current frame can condition action inference.
     """
 
     def __init__(
@@ -26,15 +27,13 @@ class GeometryVideoDiT(DinoVideoDiT):
             output_patch_space="dense",
         )
         self.output_channels = 1
-        self.fuse_vae_embedding_in_latents = False
+        self.fuse_vae_embedding_in_latents = True
 
     def pre_dit(self, x, timestep, context, context_mask=None,
                 fuse_vae_embedding_in_latents=False):
         if x.ndim != 5 or x.shape[1] != 1:
             raise ValueError("Geometry expert input must be [B,1,T,H,W].")
-        if fuse_vae_embedding_in_latents:
-            raise ValueError("Geometry expert has no clean first-frame depth condition.")
         return super().pre_dit(
             x=x, timestep=timestep, context=context, context_mask=context_mask,
-            fuse_vae_embedding_in_latents=False,
+            fuse_vae_embedding_in_latents=fuse_vae_embedding_in_latents,
         )

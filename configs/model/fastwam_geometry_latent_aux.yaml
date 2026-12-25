@@ -1,0 +1,27 @@
+defaults:
+  - fastwam_wan5b_dino_s_aux_mot_short_qwen3vl_hist4
+  - _self_
+
+# N1: no fourth expert. The auxiliary head never participates in infer_action.
+dino_future_mode: predict
+dino_video_dit_config:
+  latent_patch_size: [1, 2, 2]  # match the LIBERO 36k spatial compression
+  output_patch_space: dense
+geometry_config:
+  enabled: true
+  mode: latent_aux
+  hidden_dim: 256
+  action_conditioning: true
+  history_conditioning: true
+  predict_future: true
+  # Fixed metric [near, far] bounds per view; calibrate on training data.
+  depth_bounds: [[0.25, 3.0], [0.02, 2.0]]
+  prediction_head:
+    hidden_dim: 512
+    num_layers: 2
+    num_heads: 8
+    use_action_hidden: false
+semantic_history_config:
+  geometry_history_enabled: true
+loss:
+  lambda_geometry: 0.01

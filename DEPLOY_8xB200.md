@@ -18,8 +18,8 @@
 | 4 | 下载 LIBERO LeRobot 2.1 四个压缩包并解压 | 四套目录齐全，视频与 Parquet 可读，记录总帧数 N |
 | 5 | 下载 Wan DiT、Wan VAE、UMT5、tokenizer、DINO-S、Qwen3-VL | 固定仓库 revision；文件完整；不混用不同格式权重 |
 | 6 | 生成 ActionDiT、DinoVideoDiT 初始化文件 | 两个 `.pt` 有效，参数形状匹配 |
-| 7 | 生成文本、VAE、DINO 缓存 | VAE 为 window_mmap；DINO 为 frame_mmap，支持历史读取 |
-| 8 | 准备对齐深度并打包 geometry cache | 每个训练 sample 都有窗口，索引/相机/尺度正确 |
+| 7 | 生成文本、VAE 缓存并在服务器准备 DINO cache | VAE 为 window_mmap；DINO 为兼容的 frame_mmap，支持历史读取 |
+| 8 | 在服务器生成与 LIBERO 帧对齐的仿真真值深度并打包 | 每个训练 sample 都有窗口，索引/相机/尺度正确 |
 | 9 | 数据检查、小模型测试、单卡及 8 卡短跑 | 四项 loss 有限，完成反向与 optimizer step，权重 checkpoint 可保存并重新加载训练 |
 | 10 | 正式训练 | 记录实际显存、吞吐、配置、数据与权重版本，并监控磁盘 |
 | 11 | 可选：安装 LIBERO 仿真器并评测 | 动作成功率评测独立于训练集 loss |
@@ -54,9 +54,9 @@
 
 基础模型文件合计约 **43.18 GB**，加 LIBERO 四包约 **47.87 GB**，不含环境、解压数据、初始化产物及训练缓存。这里 Wan DiT 按实际仓库文件大小计费，不能简单用“5B × 2 bytes”估成 10 GB。
 
-选择离线 depth teacher 时额外下载：`depth-anything/Depth-Anything-V2-Metric-Hypersim-Large` 的 `depth_anything_v2_metric_hypersim_vitl.pth`，**1.341 GB**（元数据），以及 Depth Anything V2 源码。它是本文建议的可选标签来源，**不是 ST-WAM-GEO 已内置的组件，也不代表复现 GeoSem-WAM 的 teacher**。
+Geometry 训练使用 LIBERO/MuJoCo 渲染的真值米制深度。无需下载单目 depth teacher。DINO cache 来源及服务器下载/对齐核验见 [真值几何与 CAIR 训练指南](configs/TRAIN_LIBERO_GT_GEOMETRY_CAIR.md)。其中 DINO payload 约 83.61 GB，仅应放在训练服务器的数据盘。
 
-以下不是从基础权重开始训练的必需下载：已训练 ST-WAM checkpoint、整个 Wan2.1 模型、完整 DiffSynth 模型合集、Mask2Former/SAM、RoboTwin 数据与仿真资产、LIBERO 官方 HDF5 演示。当前训练读取的是上述处理后的 LeRobot 2.1 数据；使用现成仿真深度重放方案时，HDF5/状态等额外输入按该方案单独准备。
+以下不是从基础权重开始训练的必需下载：已训练 ST-WAM checkpoint、整个 Wan2.1 模型、完整 DiffSynth 模型合集、Mask2Former/SAM、RoboTwin 数据与仿真资产。真值深度生成需要与 no-noops LeRobot 帧精确映射的 LIBERO simulator state / source demonstration。若已无损保存对应 state 和映射 sidecar，不需另下载一份 HDF5。数据只有 RGB/动作而缺少可验证的源帧映射时，必须从演示源重建 mapping，不能假设帧顺序相同。
 
 ### 2.2 本地生成的内容
 
@@ -445,80 +445,19 @@ torchrun --standalone --nproc_per_node=8 scripts/precompute_vae_latents.py \
 
 产物目录为 `data/vae_latents_cache/libero_wan22vae38_2cam224_window_mmap`，应有 `.complete`、`metadata.json` 和 `latents.bf16.bin`。每 sample `[48,3,14,28]`。当前脚本对**不完整 mmap 不支持逐样本断点续算**，中断后会要求重建；确认目录只属于本次未完成任务后才用 `overwrite=true`。
 
-### 7.3 DINO：逐帧生成，再打包 mmap
+### 7.3 DINO cache
 
-这个脚本只支持输出 `window` 或 `frame`，**不直接输出 frame_mmap**。顶层 `dino_latent_cache_mode` 默认是 window，会覆盖数据配置；必须显式选 frame。数据加载配置中的 VAE/历史缓存依赖也需关掉，确保从 RGB 逐帧编码：
+本训练方案优先复用 ST-WAM 发布的 LIBERO DINO cache。cache 的数据来源、服务器端下载命令、元数据检查、逐帧对齐核验，以及无法验证对齐时在服务器重新计算的步骤，统一记录在[真值几何与 CAIR 训练指南](configs/TRAIN_LIBERO_GT_GEOMETRY_CAIR.md)。请按该指南将 cache 放在训练服务器的数据盘，不要下载到本地开发环境或 Git 工作区。训练配置中的 cache 目录应指向包含 `metadata.json` 和 mmap payload 的 `libero_dino_cache/` 目录。
 
-```bash
-torchrun --standalone --nproc_per_node=8 scripts/precompute_dino_latents.py \
-  "task=$STWAM_BASE_TASK" "${STWAM_COMMON[@]}" \
-  dino_latent_cache_dir=./data/dino_latents_cache/libero_dino_s_2cam224_frame_raw \
-  dino_latent_cache_mode=frame dino_latent_cache_dtype=bf16 \
-  dino_precompute_batch_size=16 dino_precompute_num_workers=2 \
-  data.train.vae_latent_cache_dir=null data.train.vae_latent_cache_required=false \
-  data.train.skip_video_load_if_latent_cached=false \
-  data.train.load_history_dino_latents=false \
-  data.train.history_dino_latent_cache_required=false overwrite=false
+Qwen 仍需读取当前 RGB，不能因为 VAE/DINO 已缓存而删除原 RGB 视频。
 
-python scripts/convert_dino_frame_cache_to_mmap.py \
-  --src ./data/dino_latents_cache/libero_dino_s_2cam224_frame_raw \
-  --dst ./data/dino_latents_cache/libero_dino_s_2cam224_pool1x1_frame_exact_mmap \
-  --read-workers 8 --read-batch-size 256
-```
+## 8. Geometry 深度：在服务器生成的仿真真值
 
-打包完成后逐帧 shape 应为 `[384,14,28]`，训练窗口 `[384,9,14,28]`，CAIR 历史 `[384,4,14,28]`。检验通过后可按磁盘保留策略归档中间 `.pt`；不能提前删除打包输入。Qwen 仍需读取当前 RGB，不能因为 VAE/DINO 已缓存而删除原 RGB 视频。
+**仓库未附带真值深度或 DINO cache 数据。**这些数据应由合作者在训练服务器获取/生成，不要保存在本地开发环境或提交到仓库。`scripts/prepare_geometry_cache.py` 仅打包已有深度窗口，不负责渲染标签。
 
-## 8. Geometry 深度：这是当前仍需准备的数据环节
+真值深度与 DINO cache 的来源、在训练服务器上的生成/下载步骤、逐帧映射核验及缓存预算统一维护在 [真值几何与 CAIR 训练指南](configs/TRAIN_LIBERO_GT_GEOMETRY_CAIR.md)。当前训练方案固定使用仿真器 metric depth，不使用单目 depth teacher。
 
-**仓库未提供逐帧 depth teacher 推理程序，也未附带可训练深度标签。**`scripts/prepare_geometry_cache.py` 仅将已有深度打包并校验。下载上面的 LIBERO RGB 演示和模型权重，不会自动得到 geometry 监督。
-
-两个可选来源：
-
-| 来源 | 额外准备 | 适用性 / 约束 |
-|---|---|---|
-| 与演示逐帧对齐的仿真 metric depth | 原始仿真状态、相机设置、匹配 MuJoCo 版本、深度渲染/重放程序 | 已有精确状态时优先；仅有 LeRobot RGB/动作包不能假定能无误恢复相同帧 |
-| 离线单目 depth teacher | teacher 源码和权重、逐帧提取适配脚本 | 可从现有 RGB 制作伪标签；metric prediction 也可能有域差异与误差 |
-
-没有精确仿真状态时，建议首轮尝试 **Depth Anything V2 Metric Hypersim Large**，使用官方 `metric_depth` 实现、`vitl` 配置及 teacher `max_depth=20`。teacher 的 20 米模型参数与训练标签 `clip(depth,0,10)/10` 是不同层次，不能为了训练 max_depth=10 而把 teacher 模型构造参数也随意改为 10。
-
-下载示例（选用 teacher 路线才执行；在下载 manifest 中补记 revision 和 SHA256）：
-
-```bash
-git clone https://github.com/DepthAnything/Depth-Anything-V2.git \
-  "$STWAM_ROOT/code/Depth-Anything-V2"
-git -C "$STWAM_ROOT/code/Depth-Anything-V2" rev-parse HEAD \
-  > deployment/depth-teacher-git-revision.txt
-python - <<'PY'
-import json, os
-from pathlib import Path
-from huggingface_hub import HfApi, snapshot_download
-repo = 'depth-anything/Depth-Anything-V2-Metric-Hypersim-Large'
-sha = HfApi().model_info(repo).sha
-dest = Path(os.environ['STWAM_ROOT']) / 'models' / repo
-snapshot_download(repo, revision=sha, local_dir=dest,
-    allow_patterns=['depth_anything_v2_metric_hypersim_vitl.pth', 'README.md'])
-Path('deployment/depth-teacher-download.json').write_text(
-    json.dumps({'repo_id': repo, 'revision': sha, 'local_dir': str(dest)}, indent=2))
-PY
-```
-
-Teacher 建议使用独立环境，或先审查其 requirements；不要让未锁版本的 OpenCV / NumPy 升级破坏训练环境。仅推理依赖可在独立环境安装；若使用 OpenCV，明确 RGB↔BGR 转换。官方 `run.py --save-numpy` 可处理单图，但不能自动完成本项目的 LeRobot 全局索引映射。
-
-### 8.1 交给执行 agent 的提取脚本规格
-
-若没有现成对齐深度，执行 agent 需要新增一个独立的离线数据准备脚本并保存代码/运行记录。**这一步是待实现的数据工具，不应把本文未提供的脚本当成已有文件执行。**训练网络不需要因提取标签而修改。
-
-要求如下：
-
-1. 按 `configs/data/libero_2cam.yaml` 的四目录顺序及 LeRobot 帧索引遍历；每个全局帧保留 suite、episode、帧号 / timestamp 映射。不要跨 episode 把索引拼错。
-2. 解码同一时刻的 `observation.images.image` 和 `observation.images.wrist_image`，**每台相机分别送入 teacher**。不要将两视角拼图当成单相机送入深度模型。
-3. 使用与训练 RGB 一致的方向、裁剪和缩放。参考 `scripts/precompute_dino_latents.py` 的 `_FrameVideoDataset._format_frame` 及 `RobotVideoDataset`，不要另加一次翻转。
-4. 每相机深度缩放至 `56×56`，左主视角、右腕视角拼成 `56×112`；对应 RGB 为 `224×448`。有无效值时使用 mask-aware resizing，避免无效值污染邻近像素。
-5. 生成数值 `.npy`：`depth_frames.npy`，shape `[N,56,112]`，float32，保留米单位；可附 `depth_valid.npy`，同形状 bool。用 `numpy.lib.format.open_memmap` 写 bank，避免把全数据 RGB 或全部深度都放进 RAM。
-6. 保存 teacher repo / revision、权重 hash、单位、输入与输出分辨率、数据目录顺序、帧映射、完成标记。可以按 GPU 分片处理，再按确定的全局索引合并；不允许靠文件名词典序猜测帧顺序。
-7. 抽查多个 suite / episode 的 RGB-depth 对照图、左右相机接缝、时间连续性、无效比例和深度分位数。当前损失不是尺度不变损失；**不能把普通 relative / inverse depth 输出直接当作米**，也不建议每帧独立 min-max 归一化破坏时间尺度。
-
-若选择已经统一到 `[0,1]` 的非 metric 表示，必须在数据清单中说明含义，并在**打包检查和训练两处**设置 `data.train.geometry_normalize=none`、按约定设置 `geometry_min_depth`（零值有效时需低于 0）。这相当于改变监督目标，需作为实验差异记录，不能混入 metric 标签。
+深度 bank 必须和 no-noops LeRobot global sample index 一一对应。通过源 demonstration state 渲染同帧 agentview / wrist depth，转为米单位，按 180° 方向校正、每路 nearest resize 至 `56×56` 并水平拼成 `[56,112]`。生成前保存 `dataset_idx -> suite/demo/source-state-frame` mapping，生成后抽查视觉对齐和深度范围。只有 RGB/动作数据而没有可验证 source-state 映射时，先从源演示重建 mapping，不能假设原始 HDF5 帧索引等于 no-noops 帧索引。
 
 ### 8.2 打包与完整性检查
 
@@ -657,7 +596,7 @@ WAIT_FOR_GPUS=0 bash scripts/train_zero1.sh 8 \
 
 纯离线训练不需要 LIBERO / RoboTwin simulator。若要评估训练结果，准备 [LIBERO 官方源码](https://github.com/Lifelong-Robot-Learning/LIBERO) 的环境及资产，使用与数据一致的 **MuJoCo 3.3.2**，配置 EGL / NVIDIA 图形库；安装 simulator 依赖时检查是否降级了训练环境包。建议单独评测环境，或在复制的训练环境内安装后再次 `pip check`。
 
-评测需保留本次训练生成的 `dataset_stats.json`、权重 checkpoint、训练展开配置，以及 Qwen/DINO/Wan VAE 资源。本版本推理仍用 DINO 和 Qwen/CAIR；depth teacher 和 geometry cache 仅用于训练。可按 `GEOMETRY_MOT_README.md` 使用原三 expert baseline task 加载 geometry checkpoint，省掉 geometry expert 的实例化；不得误选 VAE-history / infer_without_dino 配置。
+评测需保留本次训练生成的 `dataset_stats.json`、权重 checkpoint、训练展开配置，以及 Qwen/DINO/Wan VAE 资源。Ours 推理将 MuJoCo 当前真值深度编码为 geometry tokens，CAIR 同时融合 DINO 与历史深度，推理只去噪动作。A/B/C 配置和输入要求见 [真值几何与 CAIR 训练指南](configs/TRAIN_LIBERO_GT_GEOMETRY_CAIR.md)。
 
 ## 12. 如果训练 RoboTwin，替换哪些项目
 
@@ -724,4 +663,4 @@ RoboTwin 的基础预计算任务是 `robotwin_wan5b_dino_s_aux_mot_short_qwen3v
 - [LIBERO 数据发布](https://huggingface.co/datasets/yuanty/LIBERO-fastwam) / [RoboTwin 处理后数据](https://huggingface.co/datasets/yuanty/robotwin2.0-fastwam)。数据来源与文件组织同时对照 [FastWAM README](https://github.com/yuantianyuan01/FastWAM#dataset-download)，但本手册不采用其最新代码替换本地版本。
 - [Wan2.2 原始文件](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B/tree/main)、[UMT5 tokenizer](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B/tree/main/google/umt5-xxl)、[DINO timm 权重](https://huggingface.co/timm/vit_small_patch16_dinov3.lvd1689m)、[Qwen3-VL](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct)。大小核对使用这些仓库的镜像文件元数据；执行时以固定 revision 的 manifest 为准。
 - [Transformers 4.57.1 依赖声明](https://github.com/huggingface/transformers/blob/v4.57.1/setup.py)、[TorchCodec 兼容表](https://github.com/pytorch/torchcodec/tree/v0.5.0#installing-torchcodec)。
-- [Depth Anything V2 metric 使用说明](https://github.com/DepthAnything/Depth-Anything-V2/tree/main/metric_depth)、[Hypersim Large 权重](https://huggingface.co/depth-anything/Depth-Anything-V2-Metric-Hypersim-Large)。
+- [LIBERO source repository](https://github.com/Lifelong-Robot-Learning/LIBERO)、[ST-WAM ModelScope DINO cache](https://modelscope.cn/models/THU4Spiderman/Semantic_Temporal_World_Action_Model/tree/master/libero_dino_cache)。

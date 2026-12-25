@@ -4,9 +4,16 @@ defaults:
   - override /model: fastwam_geometry_mot
   - _self_
 
-# Reduce the baseline microbatch for the additional expert; tune on real GPUs.
+# C / Ours: future simulator-depth supervision, current-depth action conditioning,
+# and CAIR fusion of aligned DINO and simulator-depth history.
 batch_size: 1
 gradient_accumulation_steps: 16
+model:
+  geometry_config:
+    action_conditioning: true
+    history_conditioning: true
+  semantic_history_config:
+    geometry_history_enabled: true
 data:
   train:
     geometry_enabled: true
@@ -17,3 +24,6 @@ data:
     geometry_normalize: unit
     geometry_min_depth: 0.0
     geometry_max_depth: 10.0
+    geometry_frame_cache_path: ./data/geometry_frames/libero/depth_frames.npy
+    load_history_geometry: true
+    history_geometry_frame_offsets: [-24, -16, -8, -1]
